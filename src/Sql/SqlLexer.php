@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Egircys\DoctrineSafeMigrations\Sql;
 
 use Egircys\DoctrineSafeMigrations\Enum\Dialect;
+use Egircys\DoctrineSafeMigrations\Result\MigrationContext;
 
 /**
  * @internal
@@ -32,7 +33,10 @@ final readonly class SqlLexer
             }
 
             // Line comment: --
-            if ('-' === $ch && $i + 1 < $length && '-' === $sql[$i + 1]) {
+            if (
+                '-' === $ch && $i + 1 < $length && '-' === $sql[$i + 1]
+                && (!$dialect->isMysqlFamily() || $i + 2 >= $length || \ord($sql[$i + 2]) <= 32)
+            ) {
                 $i += 2;
                 while ($i < $length && "\n" !== $sql[$i]) {
                     ++$i;
@@ -51,6 +55,37 @@ final readonly class SqlLexer
 
             // Block comment: /* ... */ (supports nesting in PostgreSQL)
             if ('/' === $ch && $i + 1 < $length && '*' === $sql[$i + 1]) {
+                $start = $i;
+                $executablePrefixLength = $dialect->isMysqlFamily() && '/*!' === substr($sql, $i, 3) ? 3 : 0;
+                if (Dialect::MariaDB === $dialect && '/*M!' === substr($sql, $i, 4)) {
+                    $executablePrefixLength = 4;
+                }
+                if ($executablePrefixLength > 0) {
+                    $bodyStart = $i + $executablePrefixLength;
+                    $end = $this->findExecutableCommentEnd($sql, $bodyStart, $dialect);
+                    if (null === $end) {
+                        $tokens[] = new Token(TokenType::Unanalyzed, '', substr($sql, $start), $start, $length, unanalyzedReason: 'Unterminated executable SQL comment.');
+                        break;
+                    }
+                    $isConditional = false;
+                    if (1 === preg_match('/^[0-9]{5,6}/', substr($sql, $bodyStart, $end - $bodyStart), $version)) {
+                        $isConditional = true;
+                        $bodyStart += \strlen($version[0]);
+                    }
+                    foreach ($this->tokenize(substr($sql, $bodyStart, $end - $bodyStart), $dialect) as $token) {
+                        $tokens[] = new Token(
+                            $token->type,
+                            $token->value,
+                            $token->raw,
+                            $bodyStart + $token->startOffset,
+                            $bodyStart + $token->endOffset,
+                            $isConditional || $token->isConditional,
+                            $isConditional ? 'Version-qualified executable SQL depends on the database server version.' : $token->unanalyzedReason,
+                        );
+                    }
+                    $i = $end + 2;
+                    continue;
+                }
                 $i += 2;
                 $depth = 1;
                 while ($i < $length && $depth > 0) {
@@ -71,6 +106,9 @@ final readonly class SqlLexer
                     }
                     ++$i;
                 }
+                if ($depth > 0) {
+                    $tokens[] = new Token(TokenType::Unanalyzed, '', substr($sql, $start), $start, $length, unanalyzedReason: 'Unterminated SQL block comment.');
+                }
                 continue;
             }
 
@@ -84,6 +122,7 @@ final readonly class SqlLexer
                 $start = $i;
                 $i += 2;
                 $value = '';
+                $closed = false;
                 while ($i < $length) {
                     if ('\\' === $sql[$i] && $i + 1 < $length) {
                         $value .= $sql[$i + 1];
@@ -97,6 +136,7 @@ final readonly class SqlLexer
                             continue;
                         }
                         ++$i;
+                        $closed = true;
                         break;
                     }
                     $value .= $sql[$i];
@@ -108,6 +148,7 @@ final readonly class SqlLexer
                     substr($sql, $start, $i - $start),
                     $start,
                     $i,
+                    unanalyzedReason: $closed ? null : 'Unterminated escaped SQL string literal.',
                 );
                 continue;
             }
@@ -117,6 +158,7 @@ final readonly class SqlLexer
                 $start = $i;
                 ++$i;
                 $value = '';
+                $closed = false;
                 $allowBackslashEscape = $dialect->isMysqlFamily();
                 while ($i < $length) {
                     if ($allowBackslashEscape && '\\' === $sql[$i] && $i + 1 < $length) {
@@ -131,6 +173,7 @@ final readonly class SqlLexer
                             continue;
                         }
                         ++$i;
+                        $closed = true;
                         break;
                     }
                     $value .= $sql[$i];
@@ -142,6 +185,7 @@ final readonly class SqlLexer
                     substr($sql, $start, $i - $start),
                     $start,
                     $i,
+                    unanalyzedReason: $closed ? null : 'Unterminated SQL string literal.',
                 );
                 continue;
             }
@@ -167,18 +211,27 @@ final readonly class SqlLexer
                         substr($sql, $start, $i - $start),
                         $start,
                         $i,
+                        unanalyzedReason: false === $endPos ? 'Unterminated dollar-quoted SQL string literal.' : null,
                     );
                     continue;
                 }
             }
 
-            // Double-quoted identifier ("...") or backtick-quoted identifier (`...`)
-            if ('"' === $ch || '`' === $ch) {
+            // Double-quoted identifier/string ("...") or MySQL/MariaDB backtick-quoted identifier (`...`)
+            if ('"' === $ch || ('`' === $ch && $dialect->isMysqlFamily())) {
                 $quote = $ch;
                 $start = $i;
                 ++$i;
                 $value = '';
+                $closed = false;
+                // In default MySQL/MariaDB SQL mode, "..." is a string literal supporting backslash escapes.
+                $allowBackslashEscape = '"' === $quote && $dialect->isMysqlFamily();
                 while ($i < $length) {
+                    if ($allowBackslashEscape && '\\' === $sql[$i] && $i + 1 < $length) {
+                        $value .= $sql[$i + 1];
+                        $i += 2;
+                        continue;
+                    }
                     if ($sql[$i] === $quote) {
                         if ($i + 1 < $length && $sql[$i + 1] === $quote) {
                             $value .= $quote;
@@ -186,6 +239,7 @@ final readonly class SqlLexer
                             continue;
                         }
                         ++$i;
+                        $closed = true;
                         break;
                     }
                     $value .= $sql[$i];
@@ -197,6 +251,7 @@ final readonly class SqlLexer
                     substr($sql, $start, $i - $start),
                     $start,
                     $i,
+                    unanalyzedReason: $closed ? null : 'Unterminated quoted SQL identifier.',
                 );
                 continue;
             }
@@ -255,6 +310,13 @@ final readonly class SqlLexer
                 continue;
             }
 
+            // Three-character operator (<=> null-safe equals in MySQL/MariaDB)
+            if ($i + 2 < $length && '<=>' === substr($sql, $i, 3)) {
+                $tokens[] = new Token(TokenType::Operator, '<=>', '<=>', $i, $i + 3);
+                $i += 3;
+                continue;
+            }
+
             // Two-character operators (::, <>, !=, <=, >=)
             if ($i + 1 < $length) {
                 $two = $ch.$sql[$i + 1];
@@ -278,7 +340,7 @@ final readonly class SqlLexer
      *
      * @param list<Token> $tokens
      */
-    public static function normalizeTokens(array $tokens): string
+    public static function normalizeTokens(array $tokens, Dialect $dialect = Dialect::PostgreSQL): string
     {
         if ([] === $tokens) {
             return '';
@@ -287,8 +349,10 @@ final readonly class SqlLexer
         $parts = [];
         foreach ($tokens as $index => $token) {
             $text = match ($token->type) {
-                TokenType::Word => $token->upper,
-                TokenType::Identifier => strtolower($token->value),
+                // MySQL identifier case depends on server/filesystem settings.
+                // Keeping word case avoids merging distinct unquoted tables.
+                TokenType::Word => $dialect->isMysqlFamily() ? $token->raw : $token->upper,
+                TokenType::Identifier => $token->raw,
                 default => $token->raw,
             };
 
@@ -312,20 +376,48 @@ final readonly class SqlLexer
     }
 
     /**
-     * Normalizes a table name (stripping quotes, lowercasing, removing default `public.` prefix).
+     * Normalizes an identifier without losing dialect-specific name identity.
      */
-    public static function normalizeTableName(string $name): string
+    public static function normalizeTableName(string $name, Dialect $dialect = Dialect::PostgreSQL): string
     {
-        $parts = array_map(
-            static fn (string $part): string => strtolower(trim($part, " \t\n\r\"`")),
-            explode('.', $name),
-        );
-        $normalized = implode('.', $parts);
-        if (str_starts_with($normalized, 'public.')) {
-            $normalized = substr($normalized, 7);
+        return MigrationContext::normalizeTableName($name, $dialect);
+    }
+
+    private function findExecutableCommentEnd(string $sql, int $bodyStart, Dialect $dialect): ?int
+    {
+        $length = \strlen($sql);
+        $i = $bodyStart;
+
+        while ($i < $length) {
+            $ch = $sql[$i];
+            if ("'" === $ch || '"' === $ch || ('`' === $ch && $dialect->isMysqlFamily())) {
+                $quote = $ch;
+                $allowBackslash = '`' !== $quote && $dialect->isMysqlFamily();
+                ++$i;
+                while ($i < $length) {
+                    if ($allowBackslash && '\\' === $sql[$i] && $i + 1 < $length) {
+                        $i += 2;
+                        continue;
+                    }
+                    if ($sql[$i] === $quote) {
+                        if ($i + 1 < $length && $sql[$i + 1] === $quote) {
+                            $i += 2;
+                            continue;
+                        }
+                        ++$i;
+                        break;
+                    }
+                    ++$i;
+                }
+                continue;
+            }
+            if ('*' === $ch && $i + 1 < $length && '/' === $sql[$i + 1]) {
+                return $i;
+            }
+            ++$i;
         }
 
-        return $normalized;
+        return null;
     }
 
     private function isAsciiDigit(string $ch): bool

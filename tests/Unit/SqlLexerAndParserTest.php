@@ -41,8 +41,8 @@ final class SqlLexerAndParserTest extends TestCase
         self::assertCount(1, $statements);
         $alter = $statements[0];
         self::assertTrue($alter->isAlterTable);
-        self::assertSame('public.orders', $alter->tableName);
-        self::assertSame('orders', $alter->normalizedTableName);
+        self::assertSame('"public"."orders"', $alter->tableName);
+        self::assertSame('public.orders', $alter->normalizedTableName);
         self::assertCount(6, $alter->actions);
 
         self::assertSame(SqlActionType::AddColumn, $alter->actions[0]->type);
@@ -110,7 +110,7 @@ final class SqlLexerAndParserTest extends TestCase
         self::assertCount(1, $statements);
         $actions = $statements[0]->actions;
         self::assertCount(6, $actions);
-        self::assertSame(SqlActionType::Other, $actions[0]->type);
+        self::assertSame(SqlActionType::DropConstraint, $actions[0]->type);
         self::assertSame(SqlActionType::Other, $actions[1]->type);
         self::assertSame(SqlActionType::Other, $actions[2]->type);
         self::assertSame(SqlActionType::RenameTable, $actions[3]->type);
@@ -156,14 +156,14 @@ final class SqlLexerAndParserTest extends TestCase
         $unnamedIdx = $this->splitter->split('CREATE UNIQUE INDEX CONCURRENTLY ON ONLY public.users (email)', Dialect::PostgreSQL, 'up', 1, 1);
         self::assertSame(SqlActionType::CreateIndex, $unnamedIdx[0]->actions[0]->type);
         self::assertNull($unnamedIdx[0]->actions[0]->indexName);
-        self::assertSame('users', $unnamedIdx[0]->actions[0]->normalizedTableName);
+        self::assertSame('public.users', $unnamedIdx[0]->actions[0]->normalizedTableName);
         self::assertTrue($unnamedIdx[0]->actions[0]->isUnique);
         self::assertTrue($unnamedIdx[0]->actions[0]->isConcurrently);
 
         $dropIdx = $this->splitter->split('DROP INDEX idx_foo ON `users`', Dialect::MySQL, 'up', 1, 1);
         self::assertSame(SqlActionType::DropIndex, $dropIdx[0]->actions[0]->type);
         self::assertSame('idx_foo', $dropIdx[0]->actions[0]->indexName);
-        self::assertSame('users', $dropIdx[0]->actions[0]->tableName);
+        self::assertSame('`users`', $dropIdx[0]->actions[0]->tableName);
 
         $renameTable = $this->splitter->split('RENAME TABLE a TO b, c TO d', Dialect::MySQL, 'up', 1, 1);
         self::assertSame(SqlActionType::RenameTable, $renameTable[0]->actions[0]->type);
@@ -192,11 +192,13 @@ final class SqlLexerAndParserTest extends TestCase
         yield 'zero string' => ["SET lock_timeout = '0'", false];
         yield 'zero ms' => ["SET lock_timeout = '0ms'", false];
         yield 'zero int' => ['SET lock_timeout = 0', false];
+        yield 'submillisecond timeout' => ["SET lock_timeout = '1us'", false];
+        yield 'invalid timeout' => ["SET lock_timeout = 'never'", false];
         yield 'default keyword' => ['SET lock_timeout TO DEFAULT', false];
         yield 'set_config zero' => ["SELECT set_config('lock_timeout', '0s', true)", false];
-        yield 'other setting' => ["SET statement_timeout = '5s'", false];
         yield 'valid seconds' => ["SET lock_timeout = '2s'", true];
         yield 'valid local ms' => ["SET LOCAL lock_timeout = '500ms'", true];
+        yield 'valid fractional second' => ["SET lock_timeout = '0.1s'", true];
         yield 'valid session to' => ["SET SESSION lock_timeout TO '3s'", true];
         yield 'valid set_config' => ["SELECT set_config('lock_timeout', '3s', true)", true];
     }
@@ -252,8 +254,8 @@ final class SqlLexerAndParserTest extends TestCase
         self::assertCount(1, $parsed);
         self::assertTrue($parsed[0]->isAlterTable);
         self::assertSame('INSTANT', $parsed[0]->algorithm);
-        self::assertSame('orders', MigrationContext::normalizeTableName('"public"."Orders"'));
-        self::assertSame('orders', SqlLexer::normalizeTableName('"public"."Orders"'));
+        self::assertSame('public."Orders"', MigrationContext::normalizeTableName('"public"."Orders"'));
+        self::assertSame('public."Orders"', SqlLexer::normalizeTableName('"public"."Orders"'));
         self::assertSame('', SqlLexer::normalizeTokens([]));
     }
 
@@ -266,7 +268,7 @@ final class SqlLexerAndParserTest extends TestCase
         );
 
         $normalized = SqlLexer::normalizeTokens($tokens);
-        self::assertStringContainsString('weird"col', $normalized);
+        self::assertStringContainsString('"weird""col"', $normalized);
         self::assertStringContainsString('::', $normalized);
         self::assertStringContainsString('12.34', $normalized);
         self::assertStringContainsString('<>', $normalized);

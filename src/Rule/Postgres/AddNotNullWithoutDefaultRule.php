@@ -51,7 +51,10 @@ final readonly class AddNotNullWithoutDefaultRule implements RuleInterface
             }
 
             $tableName = $action->tableName ?? '';
-            if ($context->wasTableCreatedBefore($tableName, $action->statementIndex)) {
+            if (
+                \in_array($action->type, [SqlActionType::AddColumn, SqlActionType::AlterColumnSetNotNull], true)
+                && $context->wasEmptyTableCreatedBefore($tableName, $action->statementIndex)
+            ) {
                 continue;
             }
 
@@ -78,10 +81,11 @@ final readonly class AddNotNullWithoutDefaultRule implements RuleInterface
                         $col,
                     ),
                     recipe: <<<'RECIPE'
-                        Option A (PG 11+ instant): Provide a constant, non-volatile DEFAULT value:
+                        Option A (PG 11+): A constant, non-volatile DEFAULT avoids a table rewrite but still needs a brief lock:
                           $this->addSql("ALTER TABLE users ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'active'");
-                        Option B (backfill): Add the column as nullable, backfill existing rows in batches, then add a
-                          CHECK (col IS NOT NULL) NOT VALID constraint, VALIDATE CONSTRAINT, and finally SET NOT NULL.
+                        Option B: Add a nullable column, backfill in batches, then add CHECK (col IS NOT NULL) NOT VALID.
+                        Commit before VALIDATE CONSTRAINT; ensure an all_or_nothing wrapper does not retain the ADD lock.
+                        On PG 12+, SET NOT NULL in a subsequent statement while the validated CHECK still exists, then drop the CHECK separately.
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(self::RULE_ID, $normalizedTable.'|'.$action->normalizedSql, $action->actionIndex),
                     suppressionLines: $action->coveredLines(),
@@ -102,17 +106,17 @@ final readonly class AddNotNullWithoutDefaultRule implements RuleInterface
                     method: $action->method,
                     sql: \sprintf('ALTER TABLE %s %s', $tableName, $action->rawSql),
                     message: \sprintf(
-                        'ALTER COLUMN "%s.%s" SET NOT NULL without a prior CHECK (%s IS NOT NULL) NOT VALID + VALIDATE CONSTRAINT scans the full table under ACCESS EXCLUSIVE lock.',
+                        'ALTER COLUMN "%s.%s" SET NOT NULL without a proven validated CHECK (%s IS NOT NULL) scans the full table under ACCESS EXCLUSIVE lock.',
                         $tableName,
                         $action->columnName,
                         $action->columnName,
                     ),
                     recipe: <<<'RECIPE'
-                        1. Add an unvalidated CHECK constraint (metadata-only lock):
-                           $this->addSql('ALTER TABLE tbl ADD CONSTRAINT chk_col_not_null CHECK (col IS NOT NULL) NOT VALID');
-                        2. Validate without blocking reads/writes:
-                           $this->addSql('ALTER TABLE tbl VALIDATE CONSTRAINT chk_col_not_null');
-                        3. On PG 12+, SET NOT NULL now skips the full scan; then drop the redundant CHECK constraint.
+                        1. With a short lock_timeout, add CHECK: $this->addSql('ALTER TABLE tbl ADD CONSTRAINT chk_col_not_null CHECK (col IS NOT NULL) NOT VALID');
+                        2. Commit the ADD transaction; ensure all_or_nothing does not combine it with validation.
+                        3. In a later transaction with its own lock_timeout: $this->addSql('ALTER TABLE tbl VALIDATE CONSTRAINT chk_col_not_null');
+                        4. In a subsequent statement on PG 12+, SET NOT NULL while that validated CHECK still exists to avoid the full scan.
+                        5. Drop the redundant CHECK in a subsequent statement, after SET NOT NULL.
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(self::RULE_ID, $normalizedTable.'|'.$action->normalizedSql, $action->actionIndex),
                     suppressionLines: $action->coveredLines(),

@@ -19,7 +19,7 @@ final readonly class StatementSplitter
     /**
      * Splits a SQL string (which may contain multiple semicolon-separated statements) into chunks.
      *
-     * @return list<array{rawSql: string, normalizedSql: string, tokens: list<Token>}>
+     * @return list<array{rawSql: string, normalizedSql: string, tokens: list<Token>, unanalyzedReasons: list<string>}>
      */
     public function split(string $sql, Dialect $dialect = Dialect::PostgreSQL): array
     {
@@ -48,7 +48,7 @@ final readonly class StatementSplitter
 
             if (TokenType::Semicolon === $token->type && 0 === $depth) {
                 if ([] !== $current) {
-                    $chunks[] = $this->buildChunk($sql, $current);
+                    $chunks[] = $this->buildChunk($sql, $current, $dialect);
                     $current = [];
                 }
                 continue;
@@ -58,7 +58,7 @@ final readonly class StatementSplitter
         }
 
         if ([] !== $current) {
-            $chunks[] = $this->buildChunk($sql, $current);
+            $chunks[] = $this->buildChunk($sql, $current, $dialect);
         }
 
         return $chunks;
@@ -67,18 +67,37 @@ final readonly class StatementSplitter
     /**
      * @param list<Token> $tokens
      *
-     * @return array{rawSql: string, normalizedSql: string, tokens: list<Token>}
+     * @return array{rawSql: string, normalizedSql: string, tokens: list<Token>, unanalyzedReasons: list<string>}
      */
-    private function buildChunk(string $sourceSql, array $tokens): array
+    private function buildChunk(string $sourceSql, array $tokens, Dialect $dialect): array
     {
         $first = $tokens[0];
         $last = $tokens[\count($tokens) - 1];
         $rawSlice = trim(substr($sourceSql, $first->startOffset, $last->endOffset - $first->startOffset));
+        $reasons = [];
+        $depth = 0;
+        foreach ($tokens as $token) {
+            if (null !== $token->unanalyzedReason) {
+                $reasons[] = $token->unanalyzedReason;
+            }
+            if (TokenType::LParen === $token->type) {
+                ++$depth;
+            } elseif (TokenType::RParen === $token->type) {
+                --$depth;
+                if ($depth < 0) {
+                    $reasons[] = 'Unbalanced SQL parentheses.';
+                }
+            }
+        }
+        if (0 !== $depth) {
+            $reasons[] = 'Unbalanced SQL parentheses.';
+        }
 
         return [
             'rawSql' => $rawSlice,
-            'normalizedSql' => SqlLexer::normalizeTokens($tokens),
+            'normalizedSql' => SqlLexer::normalizeTokens($tokens, $dialect),
             'tokens' => $tokens,
+            'unanalyzedReasons' => array_values(array_unique($reasons)),
         ];
     }
 }

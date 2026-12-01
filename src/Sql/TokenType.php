@@ -20,4 +20,5 @@ enum TokenType: string
     case Dot = 'dot';
     case Equals = 'equals';
     case Operator = 'operator';
+    case Unanalyzed = 'unanalyzed';
 }

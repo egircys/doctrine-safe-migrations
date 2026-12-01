@@ -23,8 +23,8 @@ final readonly class DiagnosticRules
         return [
             new RuleMetadata(
                 id: self::UNANALYZED_SQL,
-                title: 'Unanalyzable dynamic SQL passed to addSql()',
-                description: 'SQL passed to $this->addSql() could not be statically resolved to a literal string and was not audited for safety.',
+                title: 'Incomplete analysis of SQL or migration execution',
+                description: 'Dynamic SQL, unsupported SQL syntax, or an unexamined execution path prevents complete static analysis. Recognized operations are still checked.',
                 defaultSeverity: Severity::Warning,
             ),
             new RuleMetadata(

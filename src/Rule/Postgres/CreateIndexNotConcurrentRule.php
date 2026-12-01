@@ -25,12 +25,12 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
 
     public function title(): string
     {
-        return 'PostgreSQL CREATE/DROP INDEX without CONCURRENTLY';
+        return 'PostgreSQL CREATE/DROP/REINDEX without CONCURRENTLY';
     }
 
     public function description(): string
     {
-        return 'Creating or dropping an index without CONCURRENTLY takes a SHARE or ACCESS EXCLUSIVE lock that blocks writes (or all queries) for the entire operation.';
+        return 'Creating, dropping, or rebuilding an index without CONCURRENTLY takes a SHARE or ACCESS EXCLUSIVE lock that blocks writes (or all queries) for the entire operation.';
     }
 
     public function defaultSeverity(): Severity
@@ -47,7 +47,9 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
     {
         foreach ($context->actions() as $action) {
             if (SqlActionType::CreateIndex === $action->type) {
-                if ($action->isConcurrently) {
+                // CREATE INDEX ... ON ONLY parent is PostgreSQL's zero-downtime partitioned-index workflow
+                // (creates a metadata-only invalid parent index, then partitions are indexed CONCURRENTLY and attached).
+                if ($action->isConcurrently || $action->isOnOnly) {
                     continue;
                 }
 
@@ -69,10 +71,12 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
                         '' !== $tableName ? $tableName : '<unknown>',
                     ),
                     recipe: <<<'RECIPE'
-                        1. Override isTransactional() in this migration class:
-                           public function isTransactional(): bool { return false; }
-                        2. Use CONCURRENTLY so writes are not blocked:
+                        1. Override isTransactional() in this migration class: public function isTransactional(): bool { return false; }
+                        2. Set a session lock_timeout in a separate addSql() call and ensure all_or_nothing does not wrap it:
+                           $this->addSql("SET SESSION lock_timeout = '2s'");
+                        3. Use CONCURRENTLY in its own addSql() call:
                            $this->addSql('CREATE INDEX CONCURRENTLY idx_name ON table_name (column_name)');
+                        4. If a concurrent build fails, inspect and drop any INVALID index before retrying.
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(self::RULE_ID, $action->normalizedSql),
                     suppressionLines: $action->coveredLines(),
@@ -95,10 +99,40 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
                         '' !== $indexName ? $indexName : '<unknown>',
                     ),
                     recipe: <<<'RECIPE'
-                        1. Override isTransactional() in this migration class:
-                           public function isTransactional(): bool { return false; }
-                        2. Drop the index without blocking reads/writes:
+                        1. Override isTransactional() in this migration class: public function isTransactional(): bool { return false; }
+                        2. Set a session lock_timeout in a separate addSql() call: $this->addSql("SET SESSION lock_timeout = '2s'");
+                        3. Drop the index without blocking reads/writes (ensure all_or_nothing does not wrap this migration):
                            $this->addSql('DROP INDEX CONCURRENTLY IF EXISTS idx_name');
+                        RECIPE,
+                    fingerprint: Violation::computeFingerprint(self::RULE_ID, $action->normalizedSql),
+                    suppressionLines: $action->coveredLines(),
+                );
+                continue;
+            }
+
+            if (SqlActionType::Reindex === $action->type && !$action->isConcurrently) {
+                if (null !== $action->tableName && $context->wasTableCreatedBefore($action->tableName, $action->statementIndex)) {
+                    continue;
+                }
+
+                $target = $action->tableName ?? $action->indexName ?? '<unknown>';
+
+                yield new Violation(
+                    ruleId: self::RULE_ID,
+                    severity: $this->defaultSeverity(),
+                    filePath: $context->filePath,
+                    line: $action->startLine,
+                    method: $action->method,
+                    sql: $action->rawSql,
+                    message: \sprintf(
+                        'REINDEX on "%s" without CONCURRENTLY acquires SHARE / ACCESS EXCLUSIVE locks, blocking concurrent writes (or all queries) for the entire rebuild.',
+                        $target,
+                    ),
+                    recipe: <<<'RECIPE'
+                        1. Override isTransactional() in this migration class: public function isTransactional(): bool { return false; }
+                        2. Set a session lock_timeout in a separate addSql() call: $this->addSql("SET SESSION lock_timeout = '2s'");
+                        3. On PostgreSQL 12+, rebuild without blocking traffic (isolated from all_or_nothing):
+                           $this->addSql('REINDEX INDEX CONCURRENTLY idx_name');
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(self::RULE_ID, $action->normalizedSql),
                     suppressionLines: $action->coveredLines(),

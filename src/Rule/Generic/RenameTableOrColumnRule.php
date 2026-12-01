@@ -47,9 +47,17 @@ final readonly class RenameTableOrColumnRule implements RuleInterface
     {
         foreach ($context->actions() as $action) {
             if (SqlActionType::RenameTable === $action->type && !$action->isAlterTableAction) {
+                $existingRenames = array_values(array_filter(
+                    $action->renames,
+                    static fn (array $r): bool => !$context->wasTableCreatedBefore($r['from'], $action->statementIndex),
+                ));
+                if ([] !== $action->renames && [] === $existingRenames) {
+                    continue;
+                }
+
                 $pairs = array_map(
                     static fn (array $r): string => \sprintf('%s -> %s', $r['from'], $r['to']),
-                    $action->renames,
+                    [] !== $existingRenames ? $existingRenames : $action->renames,
                 );
                 $label = [] !== $pairs ? implode(', ', $pairs) : 'table';
 
@@ -127,7 +135,7 @@ final readonly class RenameTableOrColumnRule implements RuleInterface
                 SqlActionType::ChangeColumn === $action->type
                 && null !== $action->columnName
                 && null !== $action->newName
-                && strtolower($action->columnName) !== strtolower($action->newName)
+                && $this->normalizeColumnName($action->columnName, $context->dialect) !== $this->normalizeColumnName($action->newName, $context->dialect)
             ) {
                 yield new Violation(
                     ruleId: self::RULE_ID,
@@ -148,6 +156,19 @@ final readonly class RenameTableOrColumnRule implements RuleInterface
                 );
             }
         }
+    }
+
+    private function normalizeColumnName(string $name, Dialect $dialect): string
+    {
+        $trimmed = trim($name);
+        $length = \strlen($trimmed);
+        if ($length >= 2 && ('`' === $trimmed[0] || '"' === $trimmed[0]) && $trimmed[0] === $trimmed[$length - 1]) {
+            $unquoted = str_replace($trimmed[0].$trimmed[0], $trimmed[0], substr($trimmed, 1, -1));
+
+            return $dialect->isMysqlFamily() ? strtolower($unquoted) : $unquoted;
+        }
+
+        return strtolower($trimmed);
     }
 
     private function recipe(): string

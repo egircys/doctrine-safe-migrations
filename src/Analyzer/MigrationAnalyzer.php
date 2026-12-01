@@ -17,6 +17,7 @@ use Egircys\DoctrineSafeMigrations\Result\AnalysisReport;
 use Egircys\DoctrineSafeMigrations\Result\MigrationContext;
 use Egircys\DoctrineSafeMigrations\Result\ParseError;
 use Egircys\DoctrineSafeMigrations\Result\RuleMetadata;
+use Egircys\DoctrineSafeMigrations\Result\SqlStatement;
 use Egircys\DoctrineSafeMigrations\Result\Violation;
 use Egircys\DoctrineSafeMigrations\Rule\DiagnosticRules;
 use Egircys\DoctrineSafeMigrations\Rule\RuleRegistryInterface;
@@ -84,9 +85,16 @@ final readonly class MigrationAnalyzer implements MigrationAnalyzerInterface
 
             $parsedStatements = [];
             $statementIndex = 0;
+            $callIndex = 0;
+            $conditionalStatementIndexes = [];
+            $hasUnanalyzedSql = false;
+            $unanalyzedStatementIndexes = [];
 
             foreach ($migration->sqlCalls as $call) {
+                $currentCallIndex = $callIndex++;
                 if (!$call->isResolved()) {
+                    $hasUnanalyzedSql = true;
+                    $unanalyzedStatementIndexes[] = $statementIndex;
                     $expr = $call->unanalyzedExpression ?? '<dynamic>';
                     $reason = $call->unanalyzedReason ?? 'Dynamic SQL passed to addSql() cannot be statically analyzed.';
 
@@ -100,8 +108,9 @@ final readonly class MigrationAnalyzer implements MigrationAnalyzerInterface
                         message: \sprintf('UNANALYZED SQL: %s', $reason),
                         recipe: <<<'RECIPE'
                             1. Prefer static SQL string literals, heredocs/nowdocs, or literal concatenations in $this->addSql(...).
-                            2. If dynamic SQL is unavoidable, audit the generated SQL carefully and document your review:
-                               // safe-migrations:ignore analysis.unanalyzed-sql -- Verified lock-safe dynamic table name from static allowlist
+                            2. Review helper methods, direct database calls, and dynamic SQL that the analyzer cannot follow.
+                            3. If this path is intentional, audit its SQL and transaction behavior and document your review:
+                               // safe-migrations:ignore analysis.unanalyzed-sql -- Audited SQL and transaction behavior in this execution path
                             RECIPE,
                         fingerprint: Violation::computeFingerprint(DiagnosticRules::UNANALYZED_SQL, $call->method.'|'.$expr),
                         suppressionLines: $call->coveredLines(),
@@ -118,9 +127,55 @@ final readonly class MigrationAnalyzer implements MigrationAnalyzerInterface
                     endLine: $call->endLine,
                     statementIndexStart: $statementIndex,
                 );
+                $inMultiStatementCall = \count($statements) > 1;
 
                 foreach ($statements as $stmt) {
-                    $parsedStatements[] = $stmt;
+                    $annotatedStmt = new SqlStatement(
+                        rawSql: $stmt->rawSql,
+                        normalizedSql: $stmt->normalizedSql,
+                        method: $stmt->method,
+                        startLine: $stmt->startLine,
+                        endLine: $stmt->endLine,
+                        statementIndex: $stmt->statementIndex,
+                        isDdl: $stmt->isDdl,
+                        actions: $stmt->actions,
+                        isAlterTable: $stmt->isAlterTable,
+                        tableName: $stmt->tableName,
+                        normalizedTableName: $stmt->normalizedTableName,
+                        algorithm: $stmt->algorithm,
+                        lock: $stmt->lock,
+                        unanalyzedReasons: $stmt->unanalyzedReasons,
+                        callIndex: $currentCallIndex,
+                        inMultiStatementCall: $inMultiStatementCall,
+                        conditionalAlgorithm: $stmt->conditionalAlgorithm,
+                        conditionalLock: $stmt->conditionalLock,
+                    );
+                    $parsedStatements[] = $annotatedStmt;
+                    if ($call->isConditional) {
+                        $conditionalStatementIndexes[] = $annotatedStmt->statementIndex;
+                    }
+                    if ([] !== $annotatedStmt->unanalyzedReasons) {
+                        $hasUnanalyzedSql = true;
+                        $unanalyzedStatementIndexes[] = $annotatedStmt->statementIndex + 1;
+                        $fileViolations[] = new Violation(
+                            ruleId: DiagnosticRules::UNANALYZED_SQL,
+                            severity: Severity::Warning,
+                            filePath: $displayPath,
+                            line: $annotatedStmt->startLine,
+                            method: $annotatedStmt->method,
+                            sql: $annotatedStmt->rawSql,
+                            message: \sprintf('UNANALYZED SQL: %s', implode(' ', $annotatedStmt->unanalyzedReasons)),
+                            recipe: <<<'RECIPE'
+                                1. Review the unsupported SQL and all effects of any procedural or dynamic execution.
+                                2. Prefer supported explicit statements so each operation can be checked.
+                                3. Keep --fail-on-unanalyzed enabled in CI; suppress only after a documented manual review:
+                                   // safe-migrations:ignore analysis.unanalyzed-sql -- Audited this unsupported statement and its lock behavior
+                                RECIPE,
+                            fingerprint: Violation::computeFingerprint(DiagnosticRules::UNANALYZED_SQL, 'sql|'.$annotatedStmt->normalizedSql),
+                            suppressionLines: $annotatedStmt->coveredLines(),
+                            isUnanalyzed: true,
+                        );
+                    }
                     ++$statementIndex;
                 }
             }
@@ -140,6 +195,9 @@ final readonly class MigrationAnalyzer implements MigrationAnalyzerInterface
                 isTransactional: $isTransactional,
                 isTransactionalOverridden: TransactionalState::DefaultTrue !== $migration->transactionalState,
                 statements: $parsedStatements,
+                conditionalStatementIndexes: $conditionalStatementIndexes,
+                hasUnanalyzedSql: $hasUnanalyzedSql,
+                unanalyzedStatementIndexes: array_values(array_unique($unanalyzedStatementIndexes)),
             );
 
             foreach ($activeRules as $rule) {

@@ -124,7 +124,7 @@ final class CheckCommand extends Command
                 'fail-on-unanalyzed',
                 null,
                 InputOption::VALUE_NONE,
-                'Exit with code 2 when any unsuppressed dynamic SQL cannot be statically analyzed.',
+                'Exit with code 2 for unsuppressed dynamic SQL, unsupported SQL, or unexamined migration execution paths.',
             )
             ->addOption(
                 'diff-base',

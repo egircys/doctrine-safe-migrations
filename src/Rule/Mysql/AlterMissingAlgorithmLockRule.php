@@ -70,16 +70,24 @@ final readonly class AlterMissingAlgorithmLockRule implements RuleInterface
                 continue;
             }
 
-            if (null !== $statement->algorithm && null !== $statement->lock) {
+            // On MySQL, explicit ALGORITHM=COPY with LOCK=DEFAULT is already reported as High by mysql.blocking-alter.
+            if (Dialect::MySQL === $context->dialect && 'COPY' === $statement->algorithm && null !== $statement->lock) {
+                continue;
+            }
+
+            $hasExplicitAlgorithm = null !== $statement->algorithm && 'DEFAULT' !== $statement->algorithm;
+            $hasExplicitLock = null !== $statement->lock && 'DEFAULT' !== $statement->lock;
+
+            if ($hasExplicitAlgorithm && $hasExplicitLock) {
                 continue;
             }
 
             $missing = [];
-            if (null === $statement->algorithm) {
-                $missing[] = 'ALGORITHM';
+            if (!$hasExplicitAlgorithm) {
+                $missing[] = 'DEFAULT' === $statement->algorithm ? 'non-DEFAULT ALGORITHM' : 'ALGORITHM';
             }
-            if (null === $statement->lock) {
-                $missing[] = 'LOCK';
+            if (!$hasExplicitLock) {
+                $missing[] = 'DEFAULT' === $statement->lock ? 'non-DEFAULT LOCK' : 'LOCK';
             }
 
             $recipe = Dialect::MariaDB === $context->dialect
