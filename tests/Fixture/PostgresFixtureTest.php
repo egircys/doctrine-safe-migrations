@@ -1,0 +1,78 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Egircys\DoctrineSafeMigrations\Tests\Fixture;
+
+use Egircys\DoctrineSafeMigrations\Analyzer\MigrationAnalyzerInterface;
+use Egircys\DoctrineSafeMigrations\Config\CheckConfig;
+use Egircys\DoctrineSafeMigrations\Enum\Dialect;
+use Egircys\DoctrineSafeMigrations\Enum\Severity;
+use Egircys\DoctrineSafeMigrations\Factory\ApplicationFactory;
+use Egircys\DoctrineSafeMigrations\Result\Violation;
+use PHPUnit\Framework\TestCase;
+
+final class PostgresFixtureTest extends TestCase
+{
+    private MigrationAnalyzerInterface $analyzer;
+
+    protected function setUp(): void
+    {
+        $this->analyzer = ApplicationFactory::createAnalyzer();
+    }
+
+    public function testAllSafeFalsePositiveProtectionFixturesProduceZeroFindings(): void
+    {
+        $discoverer = ApplicationFactory::createFileDiscoverer();
+        $safeFiles = $discoverer->discover([__DIR__.'/Safe'], __DIR__);
+
+        self::assertCount(4, $safeFiles);
+
+        $report = $this->analyzer->analyzeFiles($safeFiles, new CheckConfig(dialect: Dialect::PostgreSQL));
+
+        self::assertSame(4, $report->analyzedMigrations);
+        self::assertSame([], $report->parseErrors);
+        self::assertSame([], $report->violations);
+        self::assertSame(0, $report->exitCode(Severity::Warning, failOnUnanalyzed: true));
+    }
+
+    public function testUnsafePostgresDoctrineDiffTriggersAllExpectedRules(): void
+    {
+        $fixture = __DIR__.'/Migrations/Postgres/Version20260102000001UnsafeDoctrineDiff.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::PostgreSQL));
+
+        $ruleIds = array_map(static fn (Violation $v): string => $v->ruleId, $report->violations);
+        sort($ruleIds);
+
+        self::assertSame([
+            'generic.drop-column',
+            'pg.add-foreign-key-without-not-valid',
+            'pg.add-not-null-without-default',
+            'pg.add-not-null-without-default',
+            'pg.alter-column-type',
+            'pg.create-index-not-concurrent',
+            'pg.create-index-not-concurrent',
+            'pg.missing-lock-timeout',
+        ], $ruleIds);
+    }
+
+    public function testConcurrentIndexWithoutTransactionalOverrideTriggersCriticalViolation(): void
+    {
+        $fixture = __DIR__.'/Migrations/Postgres/Version20260102000002ConcurrentWithoutTransactionalOverride.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::PostgreSQL));
+
+        self::assertCount(1, $report->violations);
+        self::assertSame('pg.concurrent-in-transaction', $report->violations[0]->ruleId);
+        self::assertSame(Severity::Critical, $report->violations[0]->severity);
+    }
+
+    public function testPreUpLockTimeoutSatisfiesRuleAndPostUpDdlIsEvaluated(): void
+    {
+        $fixture = __DIR__.'/Migrations/Postgres/Version20260102000005PreUpLockTimeoutAndPostUpDdl.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::PostgreSQL));
+
+        self::assertCount(1, $report->violations);
+        self::assertSame('pg.create-index-not-concurrent', $report->violations[0]->ruleId);
+        self::assertSame('postUp', $report->violations[0]->method);
+    }
+}

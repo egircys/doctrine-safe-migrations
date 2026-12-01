@@ -1,0 +1,90 @@
+{
+    "name": "egircys/doctrine-safe-migrations",
+    "description": "Fast, zero-DB-connection static analysis CLI linter for Doctrine Migrations (PostgreSQL, MySQL, MariaDB).",
+    "license": "MIT",
+    "type": "library",
+    "keywords": [
+        "doctrine",
+        "migrations",
+        "symfony",
+        "postgresql",
+        "mysql",
+        "mariadb",
+        "static-analysis",
+        "linter",
+        "ci",
+        "zero-downtime",
+        "database"
+    ],
+    "authors": [
+        {
+            "name": "Egidijus Girčys",
+            "homepage": "https://egircys.com"
+        }
+    ],
+    "homepage": "https://egircys.com",
+    "support": {
+        "issues": "https://github.com/egircys/doctrine-safe-migrations/issues",
+        "source": "https://github.com/egircys/doctrine-safe-migrations",
+        "security": "https://github.com/egircys/doctrine-safe-migrations/blob/main/SECURITY.md"
+    },
+    "require": {
+        "php": ">=8.2",
+        "nikic/php-parser": "^5.0",
+        "symfony/console": "^5.4.14 || ^6.4 || ^7.0 || ^8.0"
+    },
+    "require-dev": {
+        "ergebnis/composer-normalize": "^2.45",
+        "friendsofphp/php-cs-fixer": "^3.68",
+        "phpat/phpat": "^0.12.5",
+        "phpstan/phpstan": "^2.1",
+        "phpstan/phpstan-deprecation-rules": "^2.0",
+        "phpstan/phpstan-phpunit": "^2.0",
+        "phpstan/phpstan-strict-rules": "^2.0",
+        "phpunit/phpunit": "^11.5 || ^12.0",
+        "rector/rector": "^2.0",
+        "shipmonk/composer-dependency-analyser": "^1.8",
+        "shipmonk/dead-code-detector": "^1.4.2"
+    },
+    "autoload": {
+        "psr-4": {
+            "Egircys\\DoctrineSafeMigrations\\": "src/"
+        }
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "Egircys\\DoctrineSafeMigrations\\Tests\\": "tests/"
+        }
+    },
+    "bin": [
+        "bin/doctrine-safe-migrations"
+    ],
+    "config": {
+        "allow-plugins": {
+            "ergebnis/composer-normalize": true
+        },
+        "sort-packages": true
+    },
+    "scripts": {
+        "qa": [
+            "@qa:composer",
+            "@qa:deps",
+            "@qa:cs",
+            "@qa:phpstan",
+            "@qa:rector",
+            "@test"
+        ],
+        "qa:composer": [
+            "@composer validate --strict",
+            "@composer normalize --dry-run"
+        ],
+        "qa:cs": "php-cs-fixer fix --dry-run --diff",
+        "qa:cs-fix": "php-cs-fixer fix",
+        "qa:deps": "composer-dependency-analyser",
+        "qa:phpstan": "phpstan analyse --memory-limit=512M",
+        "qa:rector": "rector process --dry-run",
+        "qa:rector-fix": "rector process",
+        "test": "phpunit",
+        "test:coverage": "phpunit --coverage-clover=build/logs/clover.xml --coverage-text"
+    }
+}

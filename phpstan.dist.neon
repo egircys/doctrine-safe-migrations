@@ -1,0 +1,27 @@
+includes:
+    - vendor/phpstan/phpstan-strict-rules/rules.neon
+    - vendor/phpstan/phpstan-phpunit/extension.neon
+    - vendor/phpstan/phpstan-phpunit/rules.neon
+    - vendor/phpstan/phpstan-deprecation-rules/rules.neon
+    - vendor/shipmonk/dead-code-detector/rules.neon
+    - vendor/phpat/phpat/extension.neon
+
+services:
+    -
+        class: Egircys\DoctrineSafeMigrations\Tests\Architecture\ArchitectureTest
+        tags:
+            - phpat.test
+
+parameters:
+    level: max
+    phpat:
+        ignore_built_in_classes: true
+        show_rule_names: true
+    paths:
+        - bin/doctrine-safe-migrations
+        - src
+        - tests
+    excludePaths:
+        - tests/Fixture/Safe
+        - tests/Fixture/Migrations
+    tmpDir: .phpstan-cache
