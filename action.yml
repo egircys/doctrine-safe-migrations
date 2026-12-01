@@ -1,0 +1,115 @@
+name: 'Doctrine Safe Migrations'
+description: 'Statically lint Doctrine Migration PHP files for lock hazards and zero-downtime regressions without a database connection.'
+author: 'Egidijus Girčys'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  paths:
+    description: 'Optional space- or newline-separated migration files or directories (auto-detected or loaded from config when omitted).'
+    required: false
+    default: ''
+  dialect:
+    description: 'Target SQL dialect: postgresql, mysql, or mariadb (auto-detected or loaded from config when omitted).'
+    required: false
+    default: ''
+  config:
+    description: 'Path to doctrine-safe-migrations.php configuration file.'
+    required: false
+    default: ''
+  baseline:
+    description: 'Path to baseline JSON file.'
+    required: false
+    default: ''
+  fail-level:
+    description: 'Minimum severity that fails CI: critical, high, or warning.'
+    required: false
+    default: 'high'
+  format:
+    description: 'Output format: github, text, json, or sarif.'
+    required: false
+    default: 'github'
+  diff-base:
+    description: 'Optional git ref to lint only changed migrations (e.g. origin/main).'
+    required: false
+    default: ''
+  working-directory:
+    description: 'Directory to run the linter in.'
+    required: false
+    default: '.'
+  version:
+    description: 'Optional Composer version constraint when auto-installing egircys/doctrine-safe-migrations (e.g. ^0.1).'
+    required: false
+    default: ''
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Run doctrine-safe-migrations
+      shell: bash
+      env:
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_DIALECT: ${{ inputs.dialect }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_FAIL_LEVEL: ${{ inputs.fail-level }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_DIFF_BASE: ${{ inputs.diff-base }}
+        INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+
+        WORKDIR="${INPUT_WORKING_DIRECTORY:-.}"
+        BIN=""
+
+        if [ -f "$WORKDIR/vendor/bin/doctrine-safe-migrations" ]; then
+          BIN="$(cd "$WORKDIR" && pwd)/vendor/bin/doctrine-safe-migrations"
+        elif [ -f "${GITHUB_ACTION_PATH}/bin/doctrine-safe-migrations" ] && [ -f "${GITHUB_ACTION_PATH}/vendor/autoload.php" ]; then
+          BIN="${GITHUB_ACTION_PATH}/bin/doctrine-safe-migrations"
+        else
+          TOOL_DIR="${RUNNER_TEMP:-/tmp}/doctrine-safe-migrations"
+          mkdir -p "$TOOL_DIR"
+          if [ ! -f "$TOOL_DIR/vendor/bin/doctrine-safe-migrations" ]; then
+            PACKAGE="egircys/doctrine-safe-migrations"
+            if [ -n "${INPUT_VERSION}" ]; then
+              PACKAGE="${PACKAGE}:${INPUT_VERSION}"
+            fi
+            composer --working-dir="$TOOL_DIR" require "$PACKAGE" --no-interaction --no-progress --prefer-dist --quiet
+          fi
+          BIN="$TOOL_DIR/vendor/bin/doctrine-safe-migrations"
+        fi
+
+        ARGS=("check")
+
+        if [ -n "${INPUT_DIALECT}" ]; then
+          ARGS+=("--dialect=${INPUT_DIALECT}")
+        fi
+        if [ -n "${INPUT_CONFIG}" ]; then
+          ARGS+=("--config=${INPUT_CONFIG}")
+        fi
+        if [ -n "${INPUT_BASELINE}" ]; then
+          ARGS+=("--baseline=${INPUT_BASELINE}")
+        fi
+        if [ -n "${INPUT_FAIL_LEVEL}" ]; then
+          ARGS+=("--fail-level=${INPUT_FAIL_LEVEL}")
+        fi
+        if [ -n "${INPUT_FORMAT}" ]; then
+          ARGS+=("--format=${INPUT_FORMAT}")
+        fi
+        if [ -n "${INPUT_DIFF_BASE}" ]; then
+          ARGS+=("--diff-base=${INPUT_DIFF_BASE}")
+        fi
+
+        if [ -n "${INPUT_PATHS}" ]; then
+          while IFS= read -r token; do
+            if [ -n "$token" ]; then
+              ARGS+=("$token")
+            fi
+          done < <(printf '%s\n' "${INPUT_PATHS}" | tr ' ' '\n')
+        fi
+
+        cd "$WORKDIR"
+        php "$BIN" "${ARGS[@]}"

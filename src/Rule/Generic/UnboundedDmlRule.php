@@ -1,0 +1,80 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Egircys\DoctrineSafeMigrations\Rule\Generic;
+
+use Egircys\DoctrineSafeMigrations\Enum\Dialect;
+use Egircys\DoctrineSafeMigrations\Enum\Severity;
+use Egircys\DoctrineSafeMigrations\Enum\SqlActionType;
+use Egircys\DoctrineSafeMigrations\Result\MigrationContext;
+use Egircys\DoctrineSafeMigrations\Result\Violation;
+use Egircys\DoctrineSafeMigrations\Rule\RuleInterface;
+
+/**
+ * @internal
+ */
+final readonly class UnboundedDmlRule implements RuleInterface
+{
+    public const RULE_ID = 'generic.unbounded-dml';
+
+    public function id(): string
+    {
+        return self::RULE_ID;
+    }
+
+    public function title(): string
+    {
+        return 'Unbounded DELETE or UPDATE without top-level WHERE';
+    }
+
+    public function description(): string
+    {
+        return 'DELETE or UPDATE without a top-level WHERE clause scans and locks every row in the table and can cause massive WAL/replication lag or data loss.';
+    }
+
+    public function defaultSeverity(): Severity
+    {
+        return Severity::Critical;
+    }
+
+    public function supports(Dialect $dialect): bool
+    {
+        return true;
+    }
+
+    public function analyze(MigrationContext $context): iterable
+    {
+        foreach ($context->actions() as $action) {
+            if (SqlActionType::Dml !== $action->type || $action->hasTopLevelWhere) {
+                continue;
+            }
+
+            $operation = $action->dmlOperation ?? 'DML';
+            $severity = 'DELETE' === $operation ? Severity::Critical : Severity::High;
+            $target = null !== $action->tableName ? \sprintf(' on "%s"', $action->tableName) : '';
+
+            yield new Violation(
+                ruleId: self::RULE_ID,
+                severity: $severity,
+                filePath: $context->filePath,
+                line: $action->startLine,
+                method: $action->method,
+                sql: $action->rawSql,
+                message: \sprintf(
+                    'Unbounded %s%s without a top-level WHERE clause affects the entire table and causes long-running row locks and replication bloat.',
+                    $operation,
+                    $target,
+                ),
+                recipe: <<<'RECIPE'
+                    1. Add an explicit top-level WHERE clause scoping the exact rows to modify.
+                    2. For large table backfills or cleanups, avoid running a single transaction inside a migration:
+                       batch by primary key range (e.g., 1,000-10,000 rows per batch) in a console command.
+                    3. For small lookup tables intentionally updated in full, suppress with "-- <reason>".
+                    RECIPE,
+                fingerprint: Violation::computeFingerprint(self::RULE_ID, $action->normalizedSql),
+                suppressionLines: $action->coveredLines(),
+            );
+        }
+    }
+}
