@@ -13,6 +13,7 @@ final readonly class SqlStatement
 {
     /**
      * @param list<SqlAction> $actions
+     * @param list<string>    $unanalyzedReasons
      */
     public function __construct(
         public string $rawSql,
@@ -28,6 +29,11 @@ final readonly class SqlStatement
         public ?string $normalizedTableName = null,
         public ?string $algorithm = null,
         public ?string $lock = null,
+        public array $unanalyzedReasons = [],
+        public int $callIndex = 0,
+        public bool $inMultiStatementCall = false,
+        public ?string $conditionalAlgorithm = null,
+        public ?string $conditionalLock = null,
     ) {
     }
 

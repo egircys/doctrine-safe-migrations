@@ -56,7 +56,7 @@ final readonly class AddNotNullWithoutDefaultRule implements RuleInterface
             }
 
             $tableName = $action->tableName ?? '';
-            if ($context->wasTableCreatedBefore($tableName, $action->statementIndex)) {
+            if ($context->wasEmptyTableCreatedBefore($tableName, $action->statementIndex)) {
                 continue;
             }
 
@@ -76,10 +76,10 @@ final readonly class AddNotNullWithoutDefaultRule implements RuleInterface
                     $col,
                 ),
                 recipe: <<<'RECIPE'
-                    Option A (instant on MySQL 8+/MariaDB 10.3+): Add an explicit DEFAULT value:
+                    Option A (instant on MySQL 8.0.12+/MariaDB 10.3+): Add an explicit DEFAULT value:
                       $this->addSql("ALTER TABLE users ADD COLUMN status VARCHAR(32) NOT NULL DEFAULT 'active', ALGORITHM=INSTANT");
                     Option B (backfill): Add the column as nullable (DEFAULT NULL), backfill rows in batches,
-                      then alter to NOT NULL with explicit ALGORITHM=INPLACE, LOCK=NONE (or gh-ost / pt-osc).
+                      then alter to NOT NULL (requires strict SQL mode and rebuilds the table in InnoDB; use ALGORITHM=INPLACE, LOCK=NONE or gh-ost / pt-osc on large tables).
                     RECIPE,
                 fingerprint: Violation::computeFingerprint(self::RULE_ID, $normalizedTable.'|'.$action->normalizedSql, $action->actionIndex),
                 suppressionLines: $action->coveredLines(),

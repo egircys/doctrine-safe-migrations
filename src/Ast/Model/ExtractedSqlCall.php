@@ -16,10 +16,11 @@ final readonly class ExtractedSqlCall
         public ?string $sql,
         public ?string $unanalyzedExpression,
         public ?string $unanalyzedReason,
+        public bool $isConditional = false,
     ) {
     }
 
-    public static function resolved(string $method, int $startLine, int $endLine, string $sql): self
+    public static function resolved(string $method, int $startLine, int $endLine, string $sql, bool $isConditional = false): self
     {
         return new self(
             method: $method,
@@ -28,6 +29,7 @@ final readonly class ExtractedSqlCall
             sql: $sql,
             unanalyzedExpression: null,
             unanalyzedReason: null,
+            isConditional: $isConditional,
         );
     }
 

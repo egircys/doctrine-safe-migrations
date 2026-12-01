@@ -7,7 +7,7 @@ Parses PHP migration files statically with `nikic/php-parser`, extracts SQL pass
 - **Zero runtime overhead**: Does not boot Symfony, require `doctrine/migrations`, or connect to a database.
 - **Minimal dependencies**: PHP `>= 8.2`, `nikic/php-parser`, `symfony/console` (`^5.4.14 || ^6.4 || ^7.0 || ^8.0`).
 - **Zero-config DX**: Auto-detects `doctrine-safe-migrations.php`, `config/packages/doctrine_migrations.yaml`, `.env` dialect, `.doctrine-safe-migrations-baseline.json`, and `GITHUB_ACTIONS=true` annotations.
-- **Fail-closed on dynamic SQL**: Unanalyzable dynamic expressions are reported explicitly (`analysis.unanalyzed-sql`) instead of silently passing.
+- **Explicit analysis gaps**: Dynamic SQL, unsupported SQL, and identifiable unexamined execution paths emit `analysis.unanalyzed-sql`. Enable `--fail-on-unanalyzed` to make these diagnostics block CI.
 
 ---
 
@@ -120,7 +120,7 @@ vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-ba
 | `--no-baseline` | `false` | Ignore any existing baseline file |
 | `--generate-baseline` | `false` | Write a baseline file for all current unsuppressed findings |
 | `--fail-level` | Config or `high` | Minimum severity that fails with exit code `1`: `critical`, `high`, or `warning` |
-| `--fail-on-unanalyzed` | Config or `false` | Exit with code `2` if any unsuppressed dynamic SQL cannot be statically resolved |
+| `--fail-on-unanalyzed` | Config or `false` | Exit with code `2` for unsuppressed dynamic SQL, unsupported SQL syntax, or identifiable unexamined execution paths |
 | `--diff-base` | *(none)* | Only lint PHP files changed relative to a git ref (e.g. `origin/main`) |
 
 ### Deterministic Exit Codes
@@ -129,7 +129,7 @@ vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-ba
 |---|---|
 | `0` | Passed (no blocking violations at or above `--fail-level`, or baseline/config generated) |
 | `1` | One or more active violations met or exceeded `--fail-level` |
-| `2` | Invalid CLI/config/baseline input, undetermined dialect, PHP syntax error, git diff failure, or unsuppressed `UNANALYZED` dynamic SQL with `--fail-on-unanalyzed` |
+| `2` | Invalid CLI/config/baseline input, undetermined dialect, PHP syntax error, git diff failure, or unsuppressed incomplete-analysis diagnostics with `--fail-on-unanalyzed` |
 
 ---
 
@@ -155,6 +155,40 @@ $this->addSql('DROP TABLE users');
 ```
 
 ---
+
+## Analysis Coverage and Safety Exemptions
+
+The analyzer checks recognized SQL operations and reports identifiable gaps in analysis. A successful result means that the configured rules found no active blocking findings; it does not prove that a migration is free of runtime effects or operational risk.
+
+- MySQL and MariaDB executable comments are analyzed as SQL. Version-qualified executable comments are also reported as incomplete analysis because the target server version is not inferred; blocking options inside versioned comments still trigger blocking DDL findings, while safety hints inside them cannot establish exemptions.
+- Each `UPDATE` or `DELETE` inside a writable CTE is checked in its own scope. An outer `WHERE` does not bound a different inner operation, and provably always-true predicates under SQL three-valued logic (such as `WHERE 1 = 1`, `WHERE TRUE`, `WHERE id = 5 OR 1 = 1`, `WHERE 1 <=> 1`, or `WHERE col IS NULL OR col IS NOT NULL`) are treated as unbounded (while selective conjunctions like `WHERE 1 = 1 AND id = 42`, `WHERE NOT NULL`, `WHERE col = col`, and MySQL/MariaDB `LIMIT`-bounded statements remain bounded).
+- Unsupported statements, procedural SQL, unparsed `ALTER TABLE` clauses, `CREATE TABLE ... INHERITS`, malformed token boundaries, session/autocommit changes (including `SET @@autocommit` and multi-assignment `SET`), and unmodeled table-populating query forms produce `analysis.unanalyzed-sql`. Benign metadata statements (`COMMENT ON ...`, `CREATE/ALTER/DROP SEQUENCE`) are recognized without spurious warnings, and recognized sibling operations still produce their own findings.
+- Local helpers, migration class traits (`use SomeTrait;`), `$this->sm` schema manager mutations, constructors (`new`) and external calls receiving migration/database/schema references (directly, by reference, via `$this->prop`, or inside arrays/ternaries/coalesces), and identifiable SQL-capable callback invocations (including `->__invoke()`, `->call()`, and array-indexed callables) are reported for manual review. Helper and trait bodies are not expanded. Stored callable bodies do not establish that their SQL executes.
+- SQL in branches or loops is checked for possible hazards, but conditional statements cannot establish protective facts. This is conservative single-file syntactic analysis, not whole-program PHP control-flow analysis, and does not inspect runtime database versions, storage engines, `sql_mode`, `foreign_key_checks`, table sizes, or Doctrine's `all_or_nothing` runner configuration.
+- On PostgreSQL, multiple semicolon-separated statements inside a single `$this->addSql("stmt1; stmt2")` call execute in an implicit transaction block even when `isTransactional()` returns `false`. Both `CONCURRENTLY` statements and `ADD ... NOT VALID` followed by `VALIDATE CONSTRAINT` inside the same multi-statement `addSql()` call are flagged accordingly.
+
+New-table exemptions require an unconditional, fully understood creation of the same object. `CREATE TABLE IF NOT EXISTS` cannot establish that the object is new. Unknown SQL, conflicting identity changes, and uncertain execution prevent that proof. A new table populated by an `INSERT` (or query-populated `CREATE TABLE`) retains its identity as newly created for non-data-dependent index locks, but is no longer assumed empty for `ADD COLUMN ... NOT NULL`, `SET NOT NULL`, PostgreSQL blocking constraints/rewrites, or MySQL/MariaDB `UNIQUE` index checks.
+
+PostgreSQL quoted case and schema qualification are preserved. MySQL/MariaDB identifier case is preserved conservatively because server settings can make table names case-sensitive. Case-only edits can therefore produce new baseline fingerprints.
+
+CHECK-based `SET NOT NULL` exemptions require a matching inheritable (`NOT NO INHERIT`) constraint that was validated before the current command and remains present (not dropped or invalidated by a column type change). Timeout protection is evaluated in statement order: resets and unknown execution invalidate it for subsequent statements, while a later supported unconditional `SET SESSION lock_timeout` can restore it. `SET LOCAL` is trusted only within a known applicable transaction.
+
+Suppressing an incomplete-analysis warning records a manual review; it does not restore safety facts that the analyzer could not establish.
+
+### Upgrading Baselines
+
+Baseline format **2** uses fingerprints that preserve object identity. Format 1 and unversioned baselines are rejected instead of silently reusing approvals created by older normalization. Adding new rules or hardening existing rules can also surface previously missed hazards on existing migrations.
+
+Review current findings before regenerating a baseline:
+
+```bash
+vendor/bin/doctrine-safe-migrations check --no-baseline --fail-level=warning --fail-on-unanalyzed
+
+# After reviewing the intended accepted findings:
+vendor/bin/doctrine-safe-migrations check --generate-baseline
+```
+
+Baseline generation accepts the current unsuppressed findings, including incomplete-analysis diagnostics. Review the resulting diff before committing it.
 
 ## Public SemVer API & Custom Rules
 
@@ -237,33 +271,41 @@ return Config::create()
 | `generic.drop-column` | `CRITICAL` | `ALTER TABLE ... DROP [COLUMN]` breaks Doctrine ORM hydration before old containers drain |
 | `generic.rename-table-or-column` | `HIGH` | `RENAME TABLE`, `ALTER TABLE ... RENAME [TO\|COLUMN]`, or MySQL `CHANGE` renaming a column |
 | `generic.truncate-table` | `CRITICAL` | `TRUNCATE [TABLE]` wipes data irreversibly under an exclusive lock |
-| `generic.unbounded-dml` | `CRITICAL` (`DELETE`) / `HIGH` (`UPDATE`) | `DELETE` or `UPDATE` without a top-level `WHERE` clause (ignores `WHERE` inside CTEs/subqueries) |
+| `generic.unbounded-dml` | `CRITICAL` (`DELETE`) / `HIGH` (`UPDATE`) | `DELETE` or `UPDATE` without its own top-level `WHERE` (or with a provably always-true `WHERE` predicate), including operations inside writable CTEs |
 
 ### PostgreSQL Rules (`--dialect=postgresql`)
 
 | Rule ID | Severity | What It Detects |
 |---|---|---|
-| `pg.create-index-not-concurrent` | `HIGH` | `CREATE [UNIQUE] INDEX` or `DROP INDEX` without `CONCURRENTLY` (exempt when indexing a table created earlier in the same migration) |
-| `pg.concurrent-in-transaction` | `CRITICAL` | `CONCURRENTLY` used in a migration where `isTransactional()` does not statically return `false` |
+| `pg.create-index-not-concurrent` | `HIGH` | `CREATE [UNIQUE] INDEX`, `DROP INDEX`, or `REINDEX` without `CONCURRENTLY` (exempt for `CREATE INDEX ... ON ONLY` partitioned parents and tables created earlier in the same migration) |
+| `pg.concurrent-in-transaction` | `CRITICAL` | `CONCURRENTLY` statements prohibited in transactions (`CREATE/DROP INDEX`, `REINDEX`, `DETACH PARTITION`) when `isTransactional()` is not `false` or inside a multi-statement `addSql()` call (allows `REFRESH MATERIALIZED VIEW CONCURRENTLY`) |
 | `pg.add-foreign-key-without-not-valid` | `HIGH` | `ADD CONSTRAINT ... FOREIGN KEY` (or inline `REFERENCES`) without `NOT VALID` |
-| `pg.add-not-null-without-default` | `HIGH` | `ADD COLUMN ... NOT NULL` without `DEFAULT`, or `ALTER COLUMN ... SET NOT NULL` without a prior `CHECK (col IS NOT NULL)` constraint |
+| `pg.blocking-constraint` | `HIGH` | `ADD CONSTRAINT ... CHECK` without `NOT VALID`, `UNIQUE`/`PRIMARY KEY` without `USING INDEX`, `EXCLUDE`, or inline `ADD COLUMN` `CHECK`/`UNIQUE`/`PRIMARY KEY` on tables not proven empty |
+| `pg.add-not-null-without-default` | `HIGH` | `ADD COLUMN ... NOT NULL` without `DEFAULT` on a table not proven empty, or `SET NOT NULL` on a non-empty table without a still-present inheritable `CHECK` validated before the current command |
+| `pg.add-column-table-rewrite` | `HIGH` | `ADD COLUMN` with a volatile `DEFAULT` (`gen_random_uuid()`, `random()`, `clock_timestamp()`, `nextval()`, etc.), `SERIAL`/`IDENTITY`, or `GENERATED ... STORED` that rewrites the table under `ACCESS EXCLUSIVE` lock (non-volatile defaults like `now()` and PG 18 `VIRTUAL` columns remain safe) |
+| `pg.validate-constraint-in-transaction` | `HIGH` | Validation after adding a `CHECK` or foreign key while the `ADD` command's stronger lock can still be held (including across semicolon-separated statements in one `addSql()` call) |
 | `pg.alter-column-type` | `HIGH` | `ALTER COLUMN ... [SET DATA] TYPE` that may rewrite the table under `ACCESS EXCLUSIVE` lock |
-| `pg.missing-lock-timeout` | `WARNING` | DDL migration without a non-zero `SET [LOCAL] lock_timeout = '...'` before the first DDL statement |
+| `pg.blocking-table-maintenance` | `HIGH` | `VACUUM FULL`, `VACUUM` inside a transaction/multi-statement `addSql()`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY`, `DETACH PARTITION` without `CONCURRENTLY`/`FINALIZE`, or `ATTACH PARTITION` of an existing table |
+| `pg.destructive-cascade` | `HIGH` | `CASCADE` on `DROP CONSTRAINT`, `DROP INDEX`, `DROP COLUMN`, `DROP TABLE`, `TRUNCATE`, or `DROP SCHEMA/VIEW/TYPE/... CASCADE` that silently drops or truncates dependent objects |
+| `pg.missing-lock-timeout` | `WARNING` | The first DDL statement without an effective positive lock timeout, including after resets, unknown execution, or ineffective `SET LOCAL` |
 
 ### MySQL / MariaDB Rules (`--dialect=mysql` / `--dialect=mariadb`)
 
 | Rule ID | Severity | What It Detects |
 |---|---|---|
-| `mysql.add-not-null-without-default` | `HIGH` | `ADD COLUMN ... NOT NULL` without `DEFAULT` (exempt on `AUTO_INCREMENT`, `GENERATED`, and newly created tables) |
-| `mysql.alter-missing-algorithm-lock` | `WARNING` | `ALTER TABLE` modifying columns/indexes/constraints without explicit `ALGORITHM` & `LOCK` clauses (or `ALGORITHM=INSTANT`) |
-| `mysql.add-unique-index` | `HIGH` | `CREATE UNIQUE INDEX` or `ALTER TABLE ... ADD UNIQUE [INDEX\|KEY\|CONSTRAINT]` on an existing table |
+| `mysql.add-not-null-without-default` | `HIGH` | `ADD COLUMN ... NOT NULL` without `DEFAULT` (exempt on `AUTO_INCREMENT`, `GENERATED`, and tables proven newly created and empty) |
+| `mysql.blocking-alter` | `HIGH` | `LOCK=SHARED` / `LOCK=EXCLUSIVE`, MySQL `ALGORITHM=COPY` (including inside versioned comments), MariaDB `ALGORITHM=COPY` without `LOCK=NONE`, MySQL `ALGORITHM=INSTANT` with `LOCK=NONE`, `ADD FOREIGN KEY` under default `foreign_key_checks=ON` (MySQL all algorithms; MariaDB `INPLACE`/`NOCOPY`/`INSTANT`), MySQL `ADD COLUMN ... GENERATED ... STORED`, MySQL `ADD PRIMARY KEY`, and MySQL `FULLTEXT`/`SPATIAL` index locking; MariaDB `COPY, LOCK=NONE` is not assumed to have MySQL's `COPY` restrictions |
+| `mysql.alter-missing-algorithm-lock` | `WARNING` | `ALTER TABLE` modifying schema/rebuilding without explicit non-`DEFAULT` `ALGORITHM` & `LOCK` clauses (or `ALGORITHM=INSTANT`) |
+| `mysql.table-rebuild-option` | `HIGH` | `CONVERT TO CHARACTER SET`, `ENGINE=...`, `ROW_FORMAT=...`, or `FORCE` triggering a full table rebuild/conversion (metadata-only `COMMENT`, `AUTO_INCREMENT`, and `DEFAULT CHARACTER SET` without `CONVERT TO` remain safe) |
+| `mysql.destructive-partition` | `CRITICAL` | `ALTER TABLE ... DROP PARTITION` or `TRUNCATE PARTITION` irreversibly deleting partition data |
+| `mysql.add-unique-index` | `HIGH` | `CREATE UNIQUE INDEX` or `ALTER TABLE ... ADD UNIQUE [INDEX\|KEY\|CONSTRAINT]` on a table not proven newly created and empty |
 | `mysql.modify-or-change-column` | `HIGH` | `MODIFY [COLUMN]` or `CHANGE [COLUMN]` that may force a blocking `ALGORITHM=COPY` table rebuild |
 
 ### Static-Analysis Diagnostics (Always Active)
 
 | Rule ID | Severity | What It Detects |
 |---|---|---|
-| `analysis.unanalyzed-sql` | `WARNING` (exit `2` with `--fail-on-unanalyzed`) | Dynamic expression passed to `$this->addSql(...)` that cannot be statically resolved |
+| `analysis.unanalyzed-sql` | `WARNING` (exit `2` with `--fail-on-unanalyzed`) | Dynamic SQL, unsupported/partial SQL syntax, or an identifiable migration execution path that was not examined |
 | `analysis.invalid-suppression` | `HIGH` | Bare `safe-migrations:ignore` without `-- <reason>` or unknown rule ID |
 
 ---
@@ -294,17 +336,29 @@ public function isTransactional(): bool
 public function up(Schema $schema): void
 {
     $this->addSql("SET lock_timeout = '2s'");
-    $this->addSql('CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_orders_org ON orders (organization_id)');
+    $this->addSql('CREATE INDEX CONCURRENTLY idx_orders_org ON orders (organization_id)');
 }
 
-// Migration 2: Two-step NOT VALID foreign key
+// Migration 2: Add the unvalidated foreign key, then COMMIT.
 public function up(Schema $schema): void
 {
     $this->addSql("SET LOCAL lock_timeout = '2s'");
     $this->addSql('ALTER TABLE orders ADD CONSTRAINT fk_orders_org FOREIGN KEY (organization_id) REFERENCES organizations (id) NOT VALID');
+}
+
+// Migration 3: Validate in a NEW transaction after Migration 2 committed.
+public function up(Schema $schema): void
+{
+    $this->addSql("SET LOCAL lock_timeout = '2s'");
     $this->addSql('ALTER TABLE orders VALIDATE CONSTRAINT fk_orders_org');
 }
 ```
+
+Ensure Doctrine's `all_or_nothing` setting or an outer transaction does not combine these migrations into one transaction. PostgreSQL retains the ADD operation's locks until commit; a separate statement alone does not release them. The same boundary is required when adding a `CHECK ... NOT VALID` before validation. Follow validation with `SET NOT NULL` in a separate statement, rather than combining the scan with that stronger-lock operation.
+
+If a concurrent index build fails, inspect the existing index's validity and use an explicit recovery plan. `IF NOT EXISTS` alone does not repair an invalid index left by a failed build.
+
+See PostgreSQL's [ALTER TABLE documentation](https://www.postgresql.org/docs/18/sql-altertable.html), [lock lifetime rules](https://www.postgresql.org/docs/18/explicit-locking.html), and [concurrent index caveats](https://www.postgresql.org/docs/18/sql-createindex.html).
 
 ### MySQL / MariaDB: Online Column & Index Additions
 

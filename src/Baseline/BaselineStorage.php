@@ -12,7 +12,7 @@ use Egircys\DoctrineSafeMigrations\Exception\BaselineException;
  */
 final readonly class BaselineStorage implements BaselineRepositoryInterface
 {
-    public const SCHEMA_VERSION = 1;
+    public const SCHEMA_VERSION = 2;
 
     public function load(string $filePath): Baseline
     {
@@ -35,8 +35,8 @@ final readonly class BaselineStorage implements BaselineRepositoryInterface
             throw new BaselineException(\sprintf('Malformed baseline file "%s": expected top-level "entries" array.', $filePath));
         }
 
-        if (isset($decoded['version']) && self::SCHEMA_VERSION !== $decoded['version']) {
-            throw new BaselineException(\sprintf('Unsupported baseline version in "%s". Expected version %d.', $filePath, self::SCHEMA_VERSION));
+        if (!isset($decoded['version']) || self::SCHEMA_VERSION !== $decoded['version']) {
+            throw new BaselineException(\sprintf('Unsupported baseline version in "%s". Expected version %d. Identifier matching and fingerprints have changed; review findings with --no-baseline before regenerating the baseline.', $filePath, self::SCHEMA_VERSION));
         }
 
         $entries = [];

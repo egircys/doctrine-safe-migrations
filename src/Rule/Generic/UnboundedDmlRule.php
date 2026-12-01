@@ -25,12 +25,12 @@ final readonly class UnboundedDmlRule implements RuleInterface
 
     public function title(): string
     {
-        return 'Unbounded DELETE or UPDATE without top-level WHERE';
+        return 'Unbounded DELETE or UPDATE without an effective top-level WHERE';
     }
 
     public function description(): string
     {
-        return 'DELETE or UPDATE without a top-level WHERE clause scans and locks every row in the table and can cause massive WAL/replication lag or data loss.';
+        return 'DELETE or UPDATE without a top-level WHERE clause (or with a provably always-true WHERE predicate) scans and locks every row in the table and can cause massive WAL/replication lag or data loss.';
     }
 
     public function defaultSeverity(): Severity
@@ -46,13 +46,28 @@ final readonly class UnboundedDmlRule implements RuleInterface
     public function analyze(MigrationContext $context): iterable
     {
         foreach ($context->actions() as $action) {
-            if (SqlActionType::Dml !== $action->type || $action->hasTopLevelWhere) {
+            if (
+                SqlActionType::Dml !== $action->type
+                || !\in_array($action->dmlOperation, ['UPDATE', 'DELETE'], true)
+                || ($action->hasTopLevelWhere && !$action->hasIneffectiveWhere)
+            ) {
                 continue;
             }
 
             $operation = $action->dmlOperation ?? 'DML';
             $severity = 'DELETE' === $operation ? Severity::Critical : Severity::High;
             $target = null !== $action->tableName ? \sprintf(' on "%s"', $action->tableName) : '';
+            $message = $action->hasIneffectiveWhere
+                ? \sprintf(
+                    'Unbounded %s%s uses a provably always-true WHERE clause, affecting the entire table and causing long-running row locks and replication bloat.',
+                    $operation,
+                    $target,
+                )
+                : \sprintf(
+                    'Unbounded %s%s without a top-level WHERE clause affects the entire table and causes long-running row locks and replication bloat.',
+                    $operation,
+                    $target,
+                );
 
             yield new Violation(
                 ruleId: self::RULE_ID,
@@ -61,13 +76,9 @@ final readonly class UnboundedDmlRule implements RuleInterface
                 line: $action->startLine,
                 method: $action->method,
                 sql: $action->rawSql,
-                message: \sprintf(
-                    'Unbounded %s%s without a top-level WHERE clause affects the entire table and causes long-running row locks and replication bloat.',
-                    $operation,
-                    $target,
-                ),
+                message: $message,
                 recipe: <<<'RECIPE'
-                    1. Add an explicit top-level WHERE clause scoping the exact rows to modify.
+                    1. Add an explicit, selective top-level WHERE clause scoping the exact rows to modify.
                     2. For large table backfills or cleanups, avoid running a single transaction inside a migration:
                        batch by primary key range (e.g., 1,000-10,000 rows per batch) in a console command.
                     3. For small lookup tables intentionally updated in full, suppress with "-- <reason>".

@@ -37,7 +37,7 @@ final readonly class Violation
 
     public static function computeFingerprint(string $ruleId, string $normalizedSql, ?int $actionIndex = null): string
     {
-        $payload = $ruleId.'|'.$normalizedSql.(null !== $actionIndex ? '|'.$actionIndex : '');
+        $payload = 'v2|'.$ruleId.'|'.$normalizedSql.(null !== $actionIndex ? '|'.$actionIndex : '');
 
         return hash('sha256', $payload);
     }

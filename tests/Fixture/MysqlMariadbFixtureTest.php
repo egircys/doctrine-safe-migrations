@@ -49,6 +49,30 @@ final class MysqlMariadbFixtureTest extends TestCase
         self::assertSame(0, $report->exitCode(Severity::Warning, failOnUnanalyzed: true));
     }
 
+    public function testExplicitBlockingMysqlAlterIsHighSeverity(): void
+    {
+        $fixture = __DIR__.'/Migrations/Mysql/Version20261201000001ExplicitBlockingAlter.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::MySQL));
+
+        self::assertCount(3, $report->violations);
+        foreach ($report->violations as $violation) {
+            self::assertSame('mysql.blocking-alter', $violation->ruleId);
+            self::assertSame(Severity::High, $violation->severity);
+            self::assertSame('up', $violation->method);
+            self::assertStringContainsString('LOCK=NONE', $violation->recipe);
+        }
+        self::assertSame(1, $report->exitCode());
+    }
+
+    public function testMariaDbCopyNoneIsNotAssumedToHaveMysqlCopyRestrictions(): void
+    {
+        $fixture = __DIR__.'/Migrations/Mariadb/Version20261201000002MariaDbCopyNone.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::MariaDB));
+
+        self::assertSame([], $report->violations);
+        self::assertSame(0, $report->exitCode(Severity::Warning, failOnUnanalyzed: true));
+    }
+
     public function testMariadbUnsafeAndSafeFixtures(): void
     {
         $unsafe = __DIR__.'/Migrations/Mariadb/Version20260104000001MariadbAlter.php';
@@ -73,5 +97,44 @@ final class MysqlMariadbFixtureTest extends TestCase
         $safe = __DIR__.'/Migrations/Mariadb/Version20260104000002SafeMariadbInstant.php';
         $safeRes = $this->analyzer->analyzeFiles([$safe], new CheckConfig(dialect: Dialect::MariaDB));
         self::assertSame([], $safeRes->violations);
+    }
+
+    public function testMysqlRebuildPartitionFkInstantLockNoneAndSafeMetadataFixtures(): void
+    {
+        $unsafe = __DIR__.'/Migrations/Mysql/Version20261201000015UnsafeRebuildPartitionAndFk.php';
+        $report = $this->analyzer->analyzeFiles([$unsafe], new CheckConfig(dialect: Dialect::MySQL));
+
+        $ruleIds = array_map(static fn (Violation $v): string => $v->ruleId, $report->violations);
+        sort($ruleIds);
+
+        self::assertSame([
+            'mysql.alter-missing-algorithm-lock',
+            'mysql.alter-missing-algorithm-lock',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+            'mysql.destructive-partition',
+            'mysql.table-rebuild-option',
+            'mysql.table-rebuild-option',
+        ], $ruleIds);
+
+        $safe = __DIR__.'/Migrations/Mysql/Version20261201000016SafeMysqlMetadataAndDropIndex.php';
+        $safeReport = $this->analyzer->analyzeFiles([$safe], new CheckConfig(dialect: Dialect::MySQL));
+        self::assertSame([], $safeReport->violations);
+        self::assertSame(0, $safeReport->exitCode(Severity::Warning, failOnUnanalyzed: true));
+    }
+
+    public function testMariadbForeignKeyNocopyAndTruncatePartitionFixture(): void
+    {
+        $fixture = __DIR__.'/Migrations/Mariadb/Version20261201000017MariadbForeignKeyAndRebuild.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::MariaDB));
+
+        $ruleIds = array_map(static fn (Violation $v): string => $v->ruleId, $report->violations);
+        sort($ruleIds);
+
+        self::assertSame([
+            'mysql.blocking-alter',
+            'mysql.destructive-partition',
+        ], $ruleIds);
     }
 }

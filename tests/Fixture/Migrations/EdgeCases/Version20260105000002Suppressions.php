@@ -29,6 +29,8 @@ final class Version20260105000002Suppressions extends AbstractMigration
         $sql = 'SELECT 1';
         // safe-migrations:ignore analysis.unanalyzed-sql -- Static allowlist verified in code review
         $this->addSql($sql);
+        // An audited unknown statement does not prove that earlier session settings remain in force.
+        $this->addSql("SET SESSION lock_timeout = '2s'");
 
         // INVALID bare suppression (missing -- reason): must NOT suppress!
         // safe-migrations:ignore generic.truncate-table

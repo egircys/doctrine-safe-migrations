@@ -36,13 +36,21 @@ use Egircys\DoctrineSafeMigrations\Rule\Generic\UnboundedDmlRule;
 use Egircys\DoctrineSafeMigrations\Rule\Mysql\AddNotNullWithoutDefaultRule as MysqlAddNotNullWithoutDefaultRule;
 use Egircys\DoctrineSafeMigrations\Rule\Mysql\AddUniqueIndexRule;
 use Egircys\DoctrineSafeMigrations\Rule\Mysql\AlterMissingAlgorithmLockRule;
+use Egircys\DoctrineSafeMigrations\Rule\Mysql\BlockingAlterRule;
+use Egircys\DoctrineSafeMigrations\Rule\Mysql\DestructivePartitionRule;
 use Egircys\DoctrineSafeMigrations\Rule\Mysql\ModifyOrChangeColumnRule;
+use Egircys\DoctrineSafeMigrations\Rule\Mysql\TableRebuildOptionRule;
+use Egircys\DoctrineSafeMigrations\Rule\Postgres\AddColumnTableRewriteRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\AddForeignKeyWithoutNotValidRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\AddNotNullWithoutDefaultRule as PostgresAddNotNullWithoutDefaultRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\AlterColumnTypeRule;
+use Egircys\DoctrineSafeMigrations\Rule\Postgres\BlockingConstraintRule;
+use Egircys\DoctrineSafeMigrations\Rule\Postgres\BlockingTableMaintenanceRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\ConcurrentInTransactionRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\CreateIndexNotConcurrentRule;
+use Egircys\DoctrineSafeMigrations\Rule\Postgres\DestructiveCascadeRule;
 use Egircys\DoctrineSafeMigrations\Rule\Postgres\MissingLockTimeoutRule;
+use Egircys\DoctrineSafeMigrations\Rule\Postgres\ValidateConstraintInTransactionRule;
 use Egircys\DoctrineSafeMigrations\Rule\RuleInterface;
 use Egircys\DoctrineSafeMigrations\Rule\RuleRegistry;
 use Egircys\DoctrineSafeMigrations\Rule\RuleRegistryInterface;
@@ -51,6 +59,7 @@ use Egircys\DoctrineSafeMigrations\Sql\SqlLexer;
 use Egircys\DoctrineSafeMigrations\Sql\SqlParser;
 use Egircys\DoctrineSafeMigrations\Sql\SqlSplitterInterface;
 use Egircys\DoctrineSafeMigrations\Sql\StatementSplitter;
+use Egircys\DoctrineSafeMigrations\Sql\WhereClauseAnalyzer;
 use PhpParser\Lexer;
 use PhpParser\ParserFactory;
 use PhpParser\PrettyPrinter\Standard;
@@ -128,6 +137,7 @@ final readonly class ApplicationFactory
         return new SqlParser(
             splitter: new StatementSplitter(new SqlLexer()),
             alterTableParser: new AlterTableParser(),
+            whereClauseAnalyzer: new WhereClauseAnalyzer(),
         );
     }
 
@@ -151,10 +161,18 @@ final readonly class ApplicationFactory
             new ConcurrentInTransactionRule(),
             new AddForeignKeyWithoutNotValidRule(),
             new PostgresAddNotNullWithoutDefaultRule(),
+            new AddColumnTableRewriteRule(),
+            new BlockingConstraintRule(),
+            new BlockingTableMaintenanceRule(),
+            new DestructiveCascadeRule(),
             new AlterColumnTypeRule(),
             new MissingLockTimeoutRule(),
+            new ValidateConstraintInTransactionRule(),
             new MysqlAddNotNullWithoutDefaultRule(),
             new AlterMissingAlgorithmLockRule(),
+            new BlockingAlterRule(),
+            new TableRebuildOptionRule(),
+            new DestructivePartitionRule(),
             new AddUniqueIndexRule(),
             new ModifyOrChangeColumnRule(),
         ];

@@ -31,7 +31,7 @@ final readonly class MissingLockTimeoutRule implements RuleInterface
 
     public function description(): string
     {
-        return 'Running DDL without SET lock_timeout risks queueing all production queries behind a blocked lock acquisition.';
+        return 'Every DDL statement needs an effective positive lock_timeout; resets and SET LOCAL outside a transaction do not provide that protection.';
     }
 
     public function defaultSeverity(): Severity
@@ -46,28 +46,52 @@ final readonly class MissingLockTimeoutRule implements RuleInterface
 
     public function analyze(MigrationContext $context): iterable
     {
-        $hasValidLockTimeoutBeforeDdl = false;
-        $firstDdl = null;
+        $hasEffectiveLockTimeout = false;
+        $firstUnprotectedDdl = null;
+        $hasUnlocatedUnknownSql = $context->hasUnanalyzedSql && [] === $context->unanalyzedStatementIndexes;
+        $hasUnmodeledTransactionChange = $hasUnlocatedUnknownSql;
 
         foreach ($context->sqlStatements() as $statement) {
+            if (\in_array($statement->statementIndex, $context->unanalyzedStatementIndexes, true)) {
+                $hasEffectiveLockTimeout = false;
+                $hasUnmodeledTransactionChange = true;
+            }
+
             foreach ($statement->actions as $action) {
-                if (SqlActionType::SetLockTimeout === $action->type && $action->isValidLockTimeout) {
-                    $hasValidLockTimeoutBeforeDdl = true;
+                if (SqlActionType::SetLockTimeout !== $action->type) {
+                    continue;
+                }
+
+                if ($action->isLocalLockTimeout && false === $context->isTransactional && !$hasUnmodeledTransactionChange) {
+                    // PostgreSQL ignores SET LOCAL outside a transaction block.
+                    continue;
+                }
+
+                if (!$action->isValidLockTimeout) {
+                    // A conditional reset can still remove a previously proven timeout.
+                    $hasEffectiveLockTimeout = false;
+                } elseif (
+                    !$hasUnlocatedUnknownSql
+                    && [] === $statement->unanalyzedReasons
+                    && !$context->isStatementConditional($action->statementIndex)
+                    && (!$action->isLocalLockTimeout || (true === $context->isTransactional && !$hasUnmodeledTransactionChange))
+                ) {
+                    $hasEffectiveLockTimeout = true;
                 }
             }
 
-            if ($statement->isDdl) {
-                $firstDdl = $statement;
+            if ($statement->isDdl && !$hasEffectiveLockTimeout) {
+                $firstUnprotectedDdl = $statement;
                 break;
             }
         }
 
-        if (!$firstDdl instanceof SqlStatement || $hasValidLockTimeoutBeforeDdl) {
+        if (!$firstUnprotectedDdl instanceof SqlStatement) {
             return;
         }
 
         $suppressionLines = array_values(array_unique(array_merge(
-            $firstDdl->coveredLines(),
+            $firstUnprotectedDdl->coveredLines(),
             [$context->upMethodLine, $context->classLine],
         )));
 
@@ -75,15 +99,15 @@ final readonly class MissingLockTimeoutRule implements RuleInterface
             ruleId: self::RULE_ID,
             severity: $this->defaultSeverity(),
             filePath: $context->filePath,
-            line: $firstDdl->startLine,
-            method: $firstDdl->method,
-            sql: $this->excerpt($firstDdl),
-            message: 'DDL migration does not set an explicit PostgreSQL lock_timeout before its first DDL statement, risking lock queue pile-ups in production.',
+            line: $firstUnprotectedDdl->startLine,
+            method: $firstUnprotectedDdl->method,
+            sql: $this->excerpt($firstUnprotectedDdl),
+            message: 'This DDL statement has no proven effective positive PostgreSQL lock_timeout, risking lock queue pile-ups in production.',
             recipe: <<<'RECIPE'
-                1. Set a short lock_timeout at the start of up() (or preUp()) before any DDL statement:
-                   $this->addSql("SET lock_timeout = '2s'");
-                2. Inside transactional migrations you may use SET LOCAL lock_timeout = '2s'.
-                3. Pair with a deployment retry policy so the migration fails fast instead of blocking live traffic.
+                1. Set a short timeout before DDL: $this->addSql("SET SESSION lock_timeout = '2s'");
+                2. Use SET LOCAL only when the DDL executes in the same known transaction.
+                3. Keep the positive timeout effective for every DDL statement; restore session settings after the migration.
+                4. Pair with a deployment retry policy so blocked lock acquisition fails fast.
                 RECIPE,
             fingerprint: Violation::computeFingerprint(self::RULE_ID, $context->className.'|missing-lock-timeout'),
             suppressionLines: $suppressionLines,

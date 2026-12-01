@@ -17,6 +17,8 @@ final readonly class Token
         public string $raw,
         public int $startOffset,
         public int $endOffset,
+        public bool $isConditional = false,
+        public ?string $unanalyzedReason = null,
     ) {
         $this->upper = strtoupper($value);
     }
@@ -29,5 +31,10 @@ final readonly class Token
     public function isWordOrIdentifier(): bool
     {
         return TokenType::Word === $this->type || TokenType::Identifier === $this->type;
+    }
+
+    public function identifierName(): string
+    {
+        return TokenType::Identifier === $this->type ? $this->raw : $this->value;
     }
 }

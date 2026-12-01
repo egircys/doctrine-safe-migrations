@@ -71,7 +71,7 @@ final class CliCheckCommandTest extends TestCase
         self::assertIsArray($run['tool']['driver']);
         self::assertSame('doctrine-safe-migrations', $run['tool']['driver']['name']);
         self::assertIsArray($run['tool']['driver']['rules']);
-        self::assertCount(17, $run['tool']['driver']['rules']);
+        self::assertCount(25, $run['tool']['driver']['rules']);
 
         self::assertIsArray($run['results']);
         self::assertCount(8, $run['results']);

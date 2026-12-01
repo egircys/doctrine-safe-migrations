@@ -52,7 +52,7 @@ final readonly class AddUniqueIndexRule implements RuleInterface
                 }
 
                 $tableName = $action->tableName ?? '';
-                if ($context->wasTableCreatedBefore($tableName, $action->statementIndex)) {
+                if ($context->wasEmptyTableCreatedBefore($tableName, $action->statementIndex)) {
                     continue;
                 }
 
@@ -79,7 +79,7 @@ final readonly class AddUniqueIndexRule implements RuleInterface
             }
 
             $tableName = $action->tableName ?? '';
-            if ($context->wasTableCreatedBefore($tableName, $action->statementIndex)) {
+            if ($context->wasEmptyTableCreatedBefore($tableName, $action->statementIndex)) {
                 continue;
             }
 
