@@ -30,7 +30,7 @@ final readonly class BlockingConstraintRule implements RuleInterface
 
     public function description(): string
     {
-        return 'Adding CHECK without NOT VALID, UNIQUE/PRIMARY KEY without USING INDEX, or EXCLUDE acquires an ACCESS EXCLUSIVE lock while scanning the table or building an index non-concurrently.';
+        return 'Adding CHECK without NOT VALID, UNIQUE/PRIMARY KEY without USING INDEX, or EXCLUDE scans the table or builds an index under ACCESS EXCLUSIVE. PRIMARY KEY USING INDEX also requires review because nullable key columns can trigger a full-table scan.';
     }
 
     public function defaultSeverity(): Severity
@@ -95,14 +95,22 @@ final readonly class BlockingConstraintRule implements RuleInterface
                 ];
             }
 
-            if ($action->isPrimaryKey && !$action->usesExistingIndex) {
+            if ($action->isPrimaryKey) {
                 $issues[] = [
                     'kind' => 'PRIMARY KEY',
-                    'message' => \sprintf(
+                    'message' => $action->usesExistingIndex ? \sprintf(
+                        'Adding PRIMARY KEY USING INDEX on "%s" may scan the entire table under an ACCESS EXCLUSIVE lock when index columns are not already NOT NULL. The existing index columns and their nullability are not established by this migration.',
+                        $tableName,
+                    ) : \sprintf(
                         'Adding PRIMARY KEY constraint on "%s" without USING INDEX builds the backing index non-concurrently and verifies NOT NULL under an ACCESS EXCLUSIVE lock.',
                         $tableName,
                     ),
-                    'recipe' => <<<'RECIPE'
+                    'recipe' => $action->usesExistingIndex ? <<<'RECIPE'
+                        1. Inspect every key column of the existing index and verify that each is already NOT NULL.
+                        2. If needed, establish NOT NULL using CHECK ... NOT VALID, committed validation, and a separate SET NOT NULL command.
+                        3. With a short lock_timeout, attach the verified index: $this->addSql('ALTER TABLE tbl ADD CONSTRAINT pk_tbl PRIMARY KEY USING INDEX pk_tbl');
+                        4. Suppress this finding only with a reason recording the verified index and NOT NULL prerequisites.
+                        RECIPE : <<<'RECIPE'
                         1. Ensure key columns are already NOT NULL (via CHECK ... NOT VALID, committed VALIDATE, then SET NOT NULL on PG 12+).
                         2. In a non-transactional migration with lock_timeout, create the unique index concurrently:
                            $this->addSql('CREATE UNIQUE INDEX CONCURRENTLY pk_tbl ON tbl (id)');

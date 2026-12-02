@@ -138,8 +138,15 @@ jobs:
       - name: Run CLI directly on safe fixtures
         run: php bin/doctrine-safe-migrations check tests/Fixture/Safe --dialect=postgresql --format=github
 
-      - name: Smoke-test composite action.yml on safe fixtures
-        uses: ./
+      - name: Build distributable Action archive
+        run: |
+          mkdir .action-dist
+          git archive HEAD | tar -x -C .action-dist
+          test -f .action-dist/action.yml
+          test -f .action-dist/action/run.sh
+
+      - name: Smoke-test archived Action with isolated runtime dependencies
+        uses: ./.action-dist
         with:
           paths: tests/Fixture/Safe
           dialect: postgresql

@@ -47,9 +47,7 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
     {
         foreach ($context->actions() as $action) {
             if (SqlActionType::CreateIndex === $action->type) {
-                // CREATE INDEX ... ON ONLY parent is PostgreSQL's zero-downtime partitioned-index workflow
-                // (creates a metadata-only invalid parent index, then partitions are indexed CONCURRENTLY and attached).
-                if ($action->isConcurrently || $action->isOnOnly) {
+                if ($action->isConcurrently) {
                     continue;
                 }
 
@@ -65,12 +63,21 @@ final readonly class CreateIndexNotConcurrentRule implements RuleInterface
                     line: $action->startLine,
                     method: $action->method,
                     sql: $action->rawSql,
-                    message: \sprintf(
+                    message: $action->isOnOnly ? \sprintf(
+                        'CREATE INDEX ON ONLY "%s" does not establish that the target is a partitioned parent. On an ordinary table it still builds the index under a SHARE lock, blocking writes; the existing relation type requires review.',
+                        '' !== $tableName ? $tableName : '<unknown>',
+                    ) : \sprintf(
                         'CREATE %sINDEX on "%s" without CONCURRENTLY acquires a SHARE lock, blocking all INSERT/UPDATE/DELETE queries until index build finishes.',
                         $action->isUnique ? 'UNIQUE ' : '',
                         '' !== $tableName ? $tableName : '<unknown>',
                     ),
-                    recipe: <<<'RECIPE'
+                    recipe: $action->isOnOnly ? <<<'RECIPE'
+                        1. Verify that the existing target is a partitioned parent before using the metadata-only ON ONLY workflow.
+                        2. For an ordinary table, set isTransactional() to false, ensure all_or_nothing does not wrap it, and use a separate session lock_timeout call.
+                        3. Build its index in a separate call: $this->addSql('CREATE INDEX CONCURRENTLY idx_name ON table_name (column_name)');
+                        4. For a verified partitioned parent, build child indexes CONCURRENTLY and attach them to the parent index.
+                        5. Suppress this finding only with a reason recording the verified partitioned-parent prerequisite.
+                        RECIPE : <<<'RECIPE'
                         1. Override isTransactional() in this migration class: public function isTransactional(): bool { return false; }
                         2. Set a session lock_timeout in a separate addSql() call and ensure all_or_nothing does not wrap it:
                            $this->addSql("SET SESSION lock_timeout = '2s'");

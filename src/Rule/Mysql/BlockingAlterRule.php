@@ -59,8 +59,22 @@ final readonly class BlockingAlterRule implements RuleInterface
 
             $effectiveLock = $statement->lock ?? $statement->conditionalLock;
             $effectiveAlgorithm = $statement->algorithm ?? $statement->conditionalAlgorithm;
+            $hasInstant = 'INSTANT' === $statement->algorithm || 'INSTANT' === $statement->conditionalAlgorithm;
+            $hasNonCopyAlgorithm = \in_array($statement->algorithm, ['INPLACE', 'NOCOPY', 'INSTANT'], true)
+                || \in_array($statement->conditionalAlgorithm, ['INPLACE', 'NOCOPY', 'INSTANT'], true);
+            $hasLockNone = 'NONE' === $statement->lock || 'NONE' === $statement->conditionalLock;
 
             $blocking = [];
+            // New/empty tables can avoid operational locking risk, but not invalid DDL options.
+            if (Dialect::MySQL === $context->dialect) {
+                if ($hasInstant && (\in_array($effectiveLock, ['NONE', 'SHARED', 'EXCLUSIVE'], true) || \in_array($statement->conditionalLock, ['NONE', 'SHARED', 'EXCLUSIVE'], true))) {
+                    $blocking[] = 'MySQL ALGORITHM=INSTANT only supports LOCK=DEFAULT (omit LOCK or use LOCK=DEFAULT)';
+                }
+                if (('COPY' === $effectiveAlgorithm || 'COPY' === $statement->conditionalAlgorithm) && $hasLockNone) {
+                    $blocking[] = 'MySQL ALGORITHM=COPY does not support LOCK=NONE';
+                }
+            }
+
             if (!$isNewTable) {
                 if ('EXCLUSIVE' === $effectiveLock || 'EXCLUSIVE' === $statement->conditionalLock) {
                     $blocking[] = 'LOCK=EXCLUSIVE blocks reads and writes';
@@ -80,14 +94,6 @@ final readonly class BlockingAlterRule implements RuleInterface
                 ) {
                     $blocking[] = 'MariaDB ALGORITHM=COPY without LOCK=NONE blocks writes on MariaDB < 11.2 and when online COPY is not explicitly required';
                 }
-
-                if (
-                    Dialect::MySQL === $context->dialect
-                    && 'INSTANT' === $statement->algorithm
-                    && ('NONE' === $statement->lock || 'NONE' === $statement->conditionalLock)
-                ) {
-                    $blocking[] = 'MySQL ALGORITHM=INSTANT does not support LOCK=NONE (fails at runtime; omit LOCK or use LOCK=DEFAULT)';
-                }
             }
 
             foreach ($statement->actions as $action) {
@@ -95,38 +101,37 @@ final readonly class BlockingAlterRule implements RuleInterface
                 $addsForeignKey = (SqlActionType::AddConstraint === $action->type && $action->isForeignKey)
                     || (Dialect::MariaDB === $context->dialect && SqlActionType::AddColumn === $action->type && $action->hasInlineReferences);
 
-                if ($addsForeignKey && !$isEmptyNewTable) {
+                if ($addsForeignKey && (!$isEmptyNewTable || $hasNonCopyAlgorithm || (Dialect::MySQL === $context->dialect && $hasLockNone))) {
                     if (Dialect::MySQL === $context->dialect) {
                         $blocking[] = 'MySQL ADD FOREIGN KEY requires ALGORITHM=COPY when foreign_key_checks=ON (blocking writes or failing under ALGORITHM=INPLACE)';
                     } elseif (
                         Dialect::MariaDB === $context->dialect
-                        && (\in_array($statement->algorithm, ['INPLACE', 'NOCOPY', 'INSTANT'], true) || \in_array($statement->conditionalAlgorithm, ['INPLACE', 'NOCOPY', 'INSTANT'], true))
+                        && $hasNonCopyAlgorithm
                     ) {
                         $algoName = $statement->algorithm ?? $statement->conditionalAlgorithm ?? 'INPLACE';
                         $blocking[] = \sprintf('MariaDB ADD FOREIGN KEY with ALGORITHM=%s fails when foreign_key_checks=ON (requires ALGORITHM=COPY unless foreign_key_checks=OFF)', $algoName);
                     }
                 }
 
-                if ($isNewTable) {
-                    continue;
-                }
-
-                if (Dialect::MySQL === $context->dialect && SqlActionType::AddColumn === $action->type && $action->isStoredGenerated) {
-                    $blocking[] = 'MySQL ADD COLUMN ... GENERATED ALWAYS AS (...) STORED requires ALGORITHM=COPY (fails under ALGORITHM=INPLACE or blocks writes)';
+                if (Dialect::MySQL === $context->dialect && SqlActionType::AddColumn === $action->type && $action->isStoredGenerated && (!$isNewTable || $hasNonCopyAlgorithm || $hasLockNone)) {
+                    $blocking[] = 'MySQL ADD COLUMN ... GENERATED ALWAYS AS (...) STORED requires ALGORITHM=COPY (fails under INPLACE/INSTANT or LOCK=NONE, or blocks writes)';
                 }
 
                 if (
                     Dialect::MySQL === $context->dialect
                     && ((SqlActionType::AddConstraint === $action->type && $action->isPrimaryKey) || (SqlActionType::AddColumn === $action->type && $action->isPrimaryKey))
+                    && (!$isEmptyNewTable || $hasInstant)
                 ) {
-                    $blocking[] = 'MySQL ADD PRIMARY KEY rebuilds the entire InnoDB clustered index and converts key columns to NOT NULL';
+                    $blocking[] = $hasInstant
+                        ? 'MySQL ADD PRIMARY KEY does not support ALGORITHM=INSTANT'
+                        : 'MySQL ADD PRIMARY KEY rebuilds the InnoDB clustered index and verifies that key values are unique and NOT NULL';
                 }
 
-                if (Dialect::MySQL === $context->dialect && ('SPATIAL' === $action->indexType || 'FULLTEXT' === $action->indexType)) {
+                if (Dialect::MySQL === $context->dialect && ('SPATIAL' === $action->indexType || 'FULLTEXT' === $action->indexType) && (!$isNewTable || $hasLockNone || $hasInstant)) {
                     if ('SPATIAL' === $action->indexType) {
                         $blocking[] = 'MySQL SPATIAL index creation does not permit concurrent DML (LOCK=NONE is unsupported; takes LOCK=SHARED)';
                     } else {
-                        $blocking[] = 'MySQL FULLTEXT index creation rebuilds the table and blocks concurrent DML if no user-defined FTS_DOC_ID column exists';
+                        $blocking[] = 'MySQL FULLTEXT index creation does not permit concurrent DML (LOCK=NONE and ALGORITHM=INSTANT are unsupported) and may rebuild the table';
                     }
                 }
             }
@@ -148,7 +153,7 @@ final readonly class BlockingAlterRule implements RuleInterface
                     1. Check the operation against the exact database version and storage engine (MySQL 8.0/8.4 vs MariaDB).
                     2. Where supported, request ALGORITHM=INPLACE, LOCK=NONE (or MariaDB ALGORITHM=NOCOPY, LOCK=NONE) so unsupported concurrency fails explicitly.
                     3. For MySQL instant-eligible operations, use ALGORITHM=INSTANT without LOCK=NONE (omit LOCK or use LOCK=DEFAULT).
-                    4. For operations requiring COPY on large tables (e.g. ADD FOREIGN KEY with foreign_key_checks=ON, SPATIAL/first FULLTEXT index), use gh-ost / pt-osc or a maintenance window.
+                    4. For COPY or blocking index operations on large tables, plan a maintenance window or verify an external schema-change workflow, including its foreign-key restrictions.
                     RECIPE,
                 fingerprint: Violation::computeFingerprint(self::RULE_ID, $statement->normalizedSql),
                 suppressionLines: $statement->coveredLines(),

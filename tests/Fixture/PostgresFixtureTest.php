@@ -26,11 +26,11 @@ final class PostgresFixtureTest extends TestCase
         $discoverer = ApplicationFactory::createFileDiscoverer();
         $safeFiles = $discoverer->discover([__DIR__.'/Safe'], __DIR__);
 
-        self::assertCount(6, $safeFiles);
+        self::assertCount(7, $safeFiles);
 
         $report = $this->analyzer->analyzeFiles($safeFiles, new CheckConfig(dialect: Dialect::PostgreSQL));
 
-        self::assertSame(6, $report->analyzedMigrations);
+        self::assertSame(7, $report->analyzedMigrations);
         self::assertSame([], $report->parseErrors);
         self::assertSame([], $report->violations);
         self::assertSame(0, $report->exitCode(Severity::Warning, failOnUnanalyzed: true));
@@ -152,5 +152,26 @@ final class PostgresFixtureTest extends TestCase
             'pg.validate-constraint-in-transaction',
         ], $ruleIds);
         self::assertSame([], $report->parseErrors);
+    }
+
+    public function testExistingSchemaAssumptionsCannotSilentlyExemptBlockingOperations(): void
+    {
+        $fixture = __DIR__.'/Migrations/Postgres/Version20261202000018UnprovenSchemaExemptions.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(
+            dialect: Dialect::PostgreSQL,
+            failLevel: Severity::Warning,
+            failOnUnanalyzed: true,
+        ));
+
+        $ruleIds = array_map(static fn (Violation $v): string => $v->ruleId, $report->violations);
+        sort($ruleIds);
+
+        self::assertSame([
+            'pg.blocking-constraint',
+            'pg.blocking-table-maintenance',
+            'pg.create-index-not-concurrent',
+        ], $ruleIds);
+        self::assertSame([], $report->parseErrors);
+        self::assertSame(1, $report->exitCode());
     }
 }

@@ -574,6 +574,294 @@ final class MigrationAstExtractorTest extends TestCase
         self::assertSame('SELECT 1', $migration->sqlCalls[0]->sql);
     }
 
+    #[DataProvider('queryExecutingResultMethods')]
+    public function testFetchAndIterateMethodsCannotHideUnexaminedSql(string $method): void
+    {
+        $source = '<?php use Doctrine\\Migrations\\AbstractMigration; final class ResultMethods extends AbstractMigration {'
+            .'public function up($schema): void {$this->connection->'.$method.'("DELETE FROM orders RETURNING id");}}';
+        $migration = $this->parser->parseSource($source, 'ResultMethods.php');
+
+        self::assertNotNull($migration);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+        self::assertStringContainsString('fetch/iterate methods execute their SQL', $migration->sqlCalls[0]->unanalyzedReason ?? '');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function queryExecutingResultMethods(): iterable
+    {
+        foreach (['fetchOne', 'fetchAssociative', 'fetchNumeric', 'fetchAllNumeric', 'fetchAllAssociative',
+            'fetchAllKeyValue', 'fetchAllAssociativeIndexed', 'fetchFirstColumn', 'iterateNumeric',
+            'iterateAssociative', 'iterateKeyValue', 'iterateAssociativeIndexed', 'iterateColumn',
+            'fetchColumn', 'fetchArray', 'fetchAssoc', 'fetchAll'] as $method) {
+            yield $method => [$method];
+        }
+    }
+
+    #[DataProvider('unexaminedFetchQueries')]
+    public function testFetchQueryDiagnosticsAreNotBypassedByReadPrefixesOrArgumentForms(string $call): void
+    {
+        $source = '<?php use Doctrine\\Migrations\\AbstractMigration; final class FetchQueries extends AbstractMigration {'
+            .'public function up($schema): void {'.$call.'}}';
+        $migration = $this->parser->parseSource($source, 'FetchQueries.php');
+
+        self::assertNotNull($migration);
+        self::assertNotEmpty($migration->sqlCalls);
+        foreach ($migration->sqlCalls as $call) {
+            self::assertFalse($call->isResolved());
+            self::assertNotNull($call->unanalyzedReason);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function unexaminedFetchQueries(): iterable
+    {
+        yield 'writable CTE' => ['$this->connection->fetchOne("WITH removed AS (DELETE FROM orders RETURNING id) SELECT count(*) FROM removed");'];
+        yield 'multiple statements' => ['$this->connection->fetchOne("SELECT 1; DELETE FROM orders");'];
+        yield 'quoted projection followed by a write' => ['$this->connection->fetchOne("SELECT \'value\'; DELETE FROM orders");'];
+        yield 'comment followed by write' => ['$this->connection->fetchOne("SELECT 1 /* probe */; DELETE FROM orders");'];
+        yield 'executable comment' => ['$this->connection->fetchOne("SELECT 1; /*! DELETE FROM orders */");'];
+        yield 'function could change settings' => ['$this->connection->fetchOne("SELECT set_config(\'lock_timeout\', \'0\', false)");'];
+        yield 'table query needs review' => ['$this->connection->fetchOne("SELECT count(*) FROM orders");'];
+        yield 'dynamic SQL' => ['$this->connection->fetchOne($sql);'];
+        yield 'named SQL argument' => ['$this->connection->fetchAllAssociative(params: [], query: "DELETE FROM orders RETURNING id");'];
+        yield 'legacy named SQL argument' => ['$this->connection->fetchAll(sql: "DELETE FROM orders RETURNING id");'];
+        yield 'unpacked arguments' => ['$this->connection->fetchOne(...$args);'];
+        yield 'missing argument' => ['$this->connection->fetchOne();'];
+        yield 'wrong named argument cannot stand in for SQL' => ['$this->connection->fetchOne(params: "SELECT 1");'];
+        yield 'first class callable passed to runner' => ['run($this->connection->fetchOne(...));'];
+        yield 'array callable passed to runner' => ['run([$this->connection, "fetchAllAssociative"]);'];
+    }
+
+    public function testLiteralOnlyFetchQueriesStayQuietWithoutExecutingStoredClosures(): void
+    {
+        $source = <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class LiteralReads extends AbstractMigration {
+                public function up($schema): void {
+                    $this->connection->fetchOne('SELECT 1');
+                    $this->connection->fetchAssociative(query: " select -2.5 AS number, NULL AS missing, TRUE AS enabled; ");
+                    $this->connection->fetchAllAssociative("SELECT 'DELETE FROM orders; ' AS text");
+                    $this->connection->fetchFirstColumn("SELECT 'it''s a literal' AS label");
+                    $storedOnly = fn () => $this->connection->fetchOne('DELETE FROM orders RETURNING id');
+                }
+            }
+            PHP;
+        $migration = $this->parser->parseSource($source, 'LiteralReads.php');
+
+        self::assertNotNull($migration);
+        self::assertSame([], $migration->sqlCalls);
+    }
+
+    #[DataProvider('lifecyclePropertyReferences')]
+    public function testPropertyReferenceFactsSurviveBetweenLifecycleMethods(string $assignment, string $execution, string $reason): void
+    {
+        $source = '<?php use Doctrine\\Migrations\\AbstractMigration; final class LifecycleProperties extends AbstractMigration {'
+            .'public function preUp($schema): void {'.$assignment.'}'
+            .'public function up($schema): void {'.$execution.'}'
+            .'}';
+        $migration = $this->parser->parseSource($source, 'LifecycleProperties.php');
+
+        self::assertNotNull($migration);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertSame('up', $migration->sqlCalls[0]->method);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+        self::assertStringContainsString($reason, $migration->sqlCalls[0]->unanalyzedReason ?? '');
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function lifecyclePropertyReferences(): iterable
+    {
+        yield 'connection' => ['$this->db = $this->connection;', '$this->db->executeStatement("DROP TABLE orders");', 'Direct database execution'];
+        yield 'conditional connection alias' => ['if ($condition) {$this->db = $this->connection;}', '$this->db->executeStatement("DROP TABLE orders");', 'Direct database execution'];
+        yield 'schema' => ['$this->plan = $schema;', '$this->plan->dropTable("orders");', 'Direct schema modification'];
+        yield 'migration alias' => ['$this->migration = $this;', '$this->migration->addSql("DROP TABLE orders");', 'migration alias'];
+        yield 'SQL callback' => ['$this->run = fn () => $this->addSql("DROP TABLE orders");', '$this->run->__invoke();', 'SQL-capable callable invocation'];
+        yield 'schema collection' => ['$this->tables = $schema->getTables();', 'foreach ($this->tables as $table) {$table->dropColumn("private_data");}', 'Direct schema modification'];
+    }
+
+    public function testPropertyFactsContinueIntoPostUpButLocalsDoNotCrossMethodsOrMigrations(): void
+    {
+        $source = <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class PostUpProperties extends AbstractMigration {
+                public function preUp($schema): void {
+                    $local = $this->connection;
+                    $this->db = $this->connection;
+                }
+                public function up($schema): void {
+                    $local = new UnrelatedObject();
+                    $local->delete('orders');
+                    $this->later = $this->db;
+                }
+                public function postUp($schema): void {
+                    $this->later->executeStatement('DROP TABLE orders');
+                }
+            }
+            PHP;
+        $migration = $this->parser->parseSource($source, 'PostUpProperties.php');
+
+        self::assertNotNull($migration);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertSame('postUp', $migration->sqlCalls[0]->method);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+
+        $other = $this->parser->parseSource(
+            '<?php use Doctrine\\Migrations\\AbstractMigration; final class Other extends AbstractMigration {'
+            .'public function up($schema): void {$this->later->executeStatement("DROP TABLE orders");}}',
+            'Other.php',
+        );
+        self::assertNotNull($other);
+        self::assertSame([], $other->sqlCalls);
+    }
+
+    #[DataProvider('schemaCollectionMutations')]
+    public function testForeachSchemaElementsRemainRecognizableMutationTargets(string $body): void
+    {
+        $source = '<?php use Doctrine\\Migrations\\AbstractMigration; final class SchemaCollections extends AbstractMigration {'
+            .'public function up($schema): void {'.$body.'}}';
+        $migration = $this->parser->parseSource($source, 'SchemaCollections.php');
+
+        self::assertNotNull($migration);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+        self::assertStringContainsString('schema', $migration->sqlCalls[0]->unanalyzedReason ?? '');
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function schemaCollectionMutations(): iterable
+    {
+        yield 'direct tables' => ['foreach ($schema->getTables() as $table) {$table->dropColumn("private_data");}'];
+        yield 'aliased tables' => ['$tables = $schema->getTables(); $alias = $tables; foreach ($alias as $table) {$table->dropColumn("private_data");}'];
+        yield 'nested columns' => ['foreach ($schema->getTables() as $table) {foreach ($table->getColumns() as $column) {$column->setNotnull(true);}}'];
+        yield 'schema manager tables' => ['foreach ($this->sm->listTables() as $table) {$table->dropColumn("private_data");}'];
+        yield 'array of tables' => ['foreach ([$schema->getTable("orders")] as $table) {$table->dropColumn("private_data");}'];
+        yield 'stored array of tables' => ['$tables = [$schema->getTable("orders")]; foreach ($tables as $table) {$table->dropColumn("private_data");}'];
+        yield 'property iteration variable' => ['foreach ($schema->getTables() as $this->table) {$this->table->dropColumn("private_data");}'];
+        yield 'external mutation helper' => ['foreach ($schema->getTables() as $table) {changeSchema($table);}'];
+    }
+
+    public function testForeachReadOnlySchemaAccessRemainsQuiet(): void
+    {
+        $source = <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class CollectionReads extends AbstractMigration {
+                public function up($schema): void {
+                    foreach ($schema->getTables() as $name => $table) {
+                        $this->write($table->getName());
+                        if ($table->hasColumn('private_data')) {
+                            foreach ($table->getColumns() as $column) {
+                                $this->write($column->getName());
+                            }
+                        }
+                    }
+                    foreach ($unrelatedObjects as $object) {$object->dropColumn('unrelated');}
+                }
+            }
+            PHP;
+        $migration = $this->parser->parseSource($source, 'CollectionReads.php');
+
+        self::assertNotNull($migration);
+        self::assertSame([], $migration->sqlCalls);
+    }
+
+    #[DataProvider('customMigrationAncestry')]
+    public function testCustomAncestryIsDiagnosedWithoutLosingLocalSql(string $declarations, string $className, string $fileName): void
+    {
+        $source = '<?php use Doctrine\\Migrations\\AbstractMigration; '.$declarations;
+        $migration = $this->parser->parseSource($source, $fileName);
+
+        self::assertNotNull($migration);
+        self::assertSame($className, $migration->className);
+        self::assertSame(TransactionalState::Unknown, $migration->transactionalState);
+        self::assertCount(2, $migration->sqlCalls);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+        self::assertStringContainsString('custom or unresolved base class', $migration->sqlCalls[0]->unanalyzedReason ?? '');
+        self::assertSame('DROP TABLE orders', $migration->sqlCalls[1]->sql);
+    }
+
+    /**
+     * @return iterable<string, array{string, string, string}>
+     */
+    public static function customMigrationAncestry(): iterable
+    {
+        yield 'external base' => [
+            'final class VersionCustom extends \\App\\Migrations\\ProjectMigration {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'VersionCustom', 'VersionCustom.php',
+        ];
+        yield 'local abstract base before concrete migration' => [
+            'abstract class ProjectMigration extends AbstractMigration {}'
+            .'final class VersionCustom extends ProjectMigration {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'VersionCustom', 'VersionCustom.php',
+        ];
+        yield 'non-abstract base before version class with nonmatching filename' => [
+            'class ProjectMigration extends AbstractMigration {public function up($schema): void {}}'
+            .'final class VersionCustom extends ProjectMigration {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'VersionCustom', 'Version_custom.php',
+        ];
+        yield 'local ancestry with custom class name' => [
+            'abstract class ProjectMigration extends AbstractMigration {}'
+            .'abstract class Intermediate extends ProjectMigration {}'
+            .'final class CustomMigration extends Intermediate {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'CustomMigration', 'custom.php',
+        ];
+        yield 'custom base also named AbstractMigration' => [
+            'final class VersionCustom extends \\App\\AbstractMigration {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'VersionCustom', 'VersionCustom.php',
+        ];
+        yield 'filename identifies migration candidate' => [
+            'final class CustomMigration extends ProjectMigration {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'CustomMigration', 'VersionCustom.php',
+        ];
+        yield 'cyclic unresolvable ancestry terminates' => [
+            'abstract class ParentOne extends ParentTwo {} abstract class ParentTwo extends ParentOne {}'
+            .'final class VersionCustom extends ParentOne {public function up($schema): void {$this->addSql("DROP TABLE orders");}}',
+            'VersionCustom', 'VersionCustom.php',
+        ];
+    }
+
+    public function testAbstractBaseAloneIsNotAnExecutedMigrationAndMissingInheritedBodyIsDiagnosed(): void
+    {
+        self::assertNull($this->parser->parseSource(
+            '<?php abstract class ProjectMigration extends \\Doctrine\\Migrations\\AbstractMigration {}',
+            'ProjectMigration.php',
+        ));
+
+        $migration = $this->parser->parseSource('<?php final class VersionInherited extends ProjectMigration {}', 'VersionInherited.php');
+        self::assertNotNull($migration);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+    }
+
+    public function testAProjectBaseNamedAbstractMigrationIsStillUnexamined(): void
+    {
+        $source = <<<'PHP'
+            <?php
+            abstract class AbstractMigration extends \Doctrine\Migrations\AbstractMigration {
+                public function up($schema): void {$this->addSql('DROP TABLE orders');}
+            }
+            final class VersionInherited extends AbstractMigration {}
+            PHP;
+        $migration = $this->parser->parseSource($source, 'VersionInherited.php');
+
+        self::assertNotNull($migration);
+        self::assertSame('VersionInherited', $migration->className);
+        self::assertCount(1, $migration->sqlCalls);
+        self::assertFalse($migration->sqlCalls[0]->isResolved());
+        self::assertSame(TransactionalState::Unknown, $migration->transactionalState);
+    }
+
     public function testSkipsNonMigrationClasses(): void
     {
         $fixture = __DIR__.'/../Fixture/Migrations/EdgeCases/NotAMigration.php';

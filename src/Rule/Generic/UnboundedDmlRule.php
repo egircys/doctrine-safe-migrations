@@ -25,12 +25,12 @@ final readonly class UnboundedDmlRule implements RuleInterface
 
     public function title(): string
     {
-        return 'Unbounded DELETE or UPDATE without an effective top-level WHERE';
+        return 'Unbounded DELETE or UPDATE without an effective WHERE or row limit';
     }
 
     public function description(): string
     {
-        return 'DELETE or UPDATE without a top-level WHERE clause (or with a provably always-true WHERE predicate) scans and locks every row in the table and can cause massive WAL/replication lag or data loss.';
+        return 'DELETE or UPDATE without an effective top-level WHERE clause or a supported row limit can affect every row in the table and cause massive WAL/replication lag or data loss.';
     }
 
     public function defaultSeverity(): Severity
@@ -49,6 +49,7 @@ final readonly class UnboundedDmlRule implements RuleInterface
             if (
                 SqlActionType::Dml !== $action->type
                 || !\in_array($action->dmlOperation, ['UPDATE', 'DELETE'], true)
+                || $action->hasRowLimit
                 || ($action->hasTopLevelWhere && !$action->hasIneffectiveWhere)
             ) {
                 continue;
@@ -78,7 +79,7 @@ final readonly class UnboundedDmlRule implements RuleInterface
                 sql: $action->rawSql,
                 message: $message,
                 recipe: <<<'RECIPE'
-                    1. Add an explicit, selective top-level WHERE clause scoping the exact rows to modify.
+                    1. Add a selective top-level WHERE clause, or a supported single-table MySQL/MariaDB LIMIT for a bounded batch.
                     2. For large table backfills or cleanups, avoid running a single transaction inside a migration:
                        batch by primary key range (e.g., 1,000-10,000 rows per batch) in a console command.
                     3. For small lookup tables intentionally updated in full, suppress with "-- <reason>".
