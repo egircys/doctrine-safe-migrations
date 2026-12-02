@@ -1075,6 +1075,10 @@ final readonly class SqlParser implements SqlSplitterInterface
             $hasIneffectiveWhere = $hasTopLevelWhere
                 && ($first->isKeyword('UPDATE') || $first->isKeyword('DELETE'))
                 && $this->whereClauseAnalyzer->isProvablyTautological($queryTokens, $dialect);
+            $hasRowLimit = $this->hasSupportedDmlRowLimit($queryTokens, $dialect);
+            if (($first->isKeyword('UPDATE') || $first->isKeyword('DELETE')) && $this->hasTopLevelKeyword($queryTokens, 'LIMIT') && !$hasRowLimit) {
+                $reasons[] = 'DML LIMIT is not a supported unconditional single-table integer row bound.';
+            }
             $actions[] = new SqlAction(
                 type: SqlActionType::Dml,
                 actionIndex: \count($actions),
@@ -1090,6 +1094,7 @@ final readonly class SqlParser implements SqlSplitterInterface
                 dmlOperation: $first->upper,
                 hasTopLevelWhere: $hasTopLevelWhere,
                 hasIneffectiveWhere: $hasIneffectiveWhere,
+                hasRowLimit: $hasRowLimit,
             );
         } elseif (!$first->isKeyword('SELECT') && !$first->isKeyword('VALUES') && !$first->isKeyword('TABLE')) {
             $reasons[] = 'Unsupported query command: '.$first->upper.'.';
@@ -1202,6 +1207,93 @@ final readonly class SqlParser implements SqlSplitterInterface
     }
 
     /**
+     * A LIMIT bounds supported single-table MySQL/MariaDB writes independently
+     * of whether they have a WHERE clause. LIMIT inside a subquery, a versioned
+     * comment, or unsupported multi-table DML cannot establish this fact.
+     *
+     * @param list<Token> $tokens
+     */
+    private function hasSupportedDmlRowLimit(array $tokens, Dialect $dialect): bool
+    {
+        $operation = $tokens[0]->upper ?? '';
+        if (!$dialect->isMysqlFamily() || !\in_array($operation, ['UPDATE', 'DELETE'], true) || $this->hasConditionalTokens($tokens)) {
+            return false;
+        }
+
+        $i = 1;
+        $modifiers = 'DELETE' === $operation ? ['LOW_PRIORITY', 'QUICK', 'IGNORE'] : ['LOW_PRIORITY', 'IGNORE'];
+        while (isset($tokens[$i]) && TokenType::Word === $tokens[$i]->type && \in_array($tokens[$i]->upper, $modifiers, true)) {
+            ++$i;
+        }
+        if ('DELETE' === $operation) {
+            if (!isset($tokens[$i]) || !$tokens[$i]->isKeyword('FROM')) {
+                return false;
+            }
+            ++$i;
+        }
+
+        [$table, $i] = $this->readQualifiedName($tokens, $i);
+        if (null === $table) {
+            return false;
+        }
+        if (isset($tokens[$i]) && $tokens[$i]->isKeyword('PARTITION')) {
+            $partitionEnd = $this->matchingParenthesis($tokens, $i + 1);
+            if (null === $partitionEnd) {
+                return false;
+            }
+            $i = $partitionEnd + 1;
+        }
+        if (isset($tokens[$i]) && $tokens[$i]->isKeyword('AS')) {
+            ++$i;
+            if (!isset($tokens[$i]) || !$tokens[$i]->isWordOrIdentifier()) {
+                return false;
+            }
+            ++$i;
+        } elseif (isset($tokens[$i]) && $tokens[$i]->isWordOrIdentifier() && !\in_array($tokens[$i]->upper, ['SET', 'WHERE', 'ORDER', 'LIMIT', 'USING', 'JOIN', 'INNER', 'LEFT', 'RIGHT', 'CROSS', 'NATURAL', 'STRAIGHT_JOIN'], true)) {
+            ++$i;
+        }
+        if (!isset($tokens[$i]) || ('UPDATE' === $operation ? !$tokens[$i]->isKeyword('SET') : !\in_array($tokens[$i]->upper, ['WHERE', 'ORDER', 'LIMIT'], true))) {
+            return false;
+        }
+
+        $depth = 0;
+        $limitIndex = null;
+        for ($count = \count($tokens); $i < $count; ++$i) {
+            if (TokenType::LParen === $tokens[$i]->type) {
+                ++$depth;
+            } elseif (TokenType::RParen === $tokens[$i]->type) {
+                --$depth;
+            } elseif (
+                0 === $depth
+                && $tokens[$i]->isKeyword('LIMIT')
+                && TokenType::Dot !== ($tokens[$i - 1]->type ?? null)
+                && TokenType::Dot !== ($tokens[$i + 1]->type ?? null)
+            ) {
+                if (null !== $limitIndex) {
+                    return false;
+                }
+                $limitIndex = $i;
+            }
+        }
+        if (null === $limitIndex) {
+            return false;
+        }
+
+        $limit = $tokens[$limitIndex + 1] ?? null;
+        if (null === $limit || TokenType::Number !== $limit->type || 1 !== preg_match('/^[0-9]+$/D', $limit->value)) {
+            return false;
+        }
+        // MySQL/MariaDB parse row counts as unsigned 64-bit integers.
+        $digits = ltrim($limit->value, '0');
+        if (\strlen($digits) > 20 || (20 === \strlen($digits) && strcmp($digits, '18446744073709551615') > 0)) {
+            return false;
+        }
+        $next = $tokens[$limitIndex + 2] ?? null;
+
+        return null === $next || (Dialect::MariaDB === $dialect && 'DELETE' === $operation && $next->isKeyword('RETURNING'));
+    }
+
+    /**
      * @param list<Token> $tokens
      */
     private function hasConditionalTokens(array $tokens): bool
@@ -1247,7 +1339,7 @@ final readonly class SqlParser implements SqlSplitterInterface
     private function hasTopLevelKeyword(array $tokens, string $keyword): bool
     {
         $depth = 0;
-        foreach ($tokens as $token) {
+        foreach ($tokens as $i => $token) {
             if (TokenType::LParen === $token->type) {
                 ++$depth;
                 continue;
@@ -1256,7 +1348,13 @@ final readonly class SqlParser implements SqlSplitterInterface
                 $depth = max(0, $depth - 1);
                 continue;
             }
-            if (0 === $depth && !$token->isConditional && $token->isKeyword($keyword)) {
+            if (
+                0 === $depth
+                && !$token->isConditional
+                && $token->isKeyword($keyword)
+                && TokenType::Dot !== ($tokens[$i - 1]->type ?? null)
+                && TokenType::Dot !== ($tokens[$i + 1]->type ?? null)
+            ) {
                 return true;
             }
         }

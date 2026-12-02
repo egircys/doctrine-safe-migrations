@@ -175,9 +175,15 @@ final readonly class BlockingTableMaintenanceRule implements RuleInterface
             if (SqlActionType::AttachPartition === $action->type) {
                 $tableName = $action->tableName ?? '';
                 $partition = $action->partitionName ?? '';
-                // Only exempt when the attached child table itself is proven newly created and empty;
-                // attaching a pre-existing populated table to a brand-new parent still locks and scans the child.
-                if ('' !== $partition && $context->wasEmptyTableCreatedBefore($partition, $action->statementIndex)) {
+                // A new child says nothing about an existing DEFAULT partition on the parent.
+                // Earlier attachments can also introduce a DEFAULT partition whose later writes
+                // are not represented by the parent's empty-table proof.
+                if (
+                    '' !== $partition
+                    && $context->wasEmptyTableCreatedBefore($partition, $action->statementIndex)
+                    && $context->wasEmptyTableCreatedBefore($tableName, $action->statementIndex)
+                    && !$this->hasPriorAttachment($context, $tableName, $action->statementIndex)
+                ) {
                     continue;
                 }
 
@@ -191,20 +197,39 @@ final readonly class BlockingTableMaintenanceRule implements RuleInterface
                     method: $action->method,
                     sql: \sprintf('ALTER TABLE %s %s', $tableName, $action->rawSql),
                     message: \sprintf(
-                        'ATTACH PARTITION "%s" to "%s" acquires an ACCESS EXCLUSIVE lock on the child table (and scans it unless a matching validated CHECK constraint already exists; also locks any DEFAULT partition).',
+                        'ATTACH PARTITION "%s" to "%s" can scan the child and any existing DEFAULT partition under ACCESS EXCLUSIVE locks. An empty new child does not establish the parent/default-partition prerequisites, which require review.',
                         '' !== $partition ? $partition : '<unknown>',
                         $tableName,
                     ),
                     recipe: <<<'RECIPE'
-                        1. Add a CHECK constraint matching the partition bounds on the child table as NOT VALID, commit, then VALIDATE CONSTRAINT.
-                        2. With a short lock_timeout, run ATTACH PARTITION so PostgreSQL skips scanning the child table under ACCESS EXCLUSIVE lock.
-                        3. Verify no DEFAULT partition needs scanning, then suppress with "-- <reason>" once pre-validated.
+                        1. For a populated child, add a matching CHECK as NOT VALID, commit, then VALIDATE CONSTRAINT.
+                        2. Inspect the parent's DEFAULT partition and validate a CHECK excluding the new range if needed.
+                        3. With a short lock_timeout, run ATTACH PARTITION after both child and DEFAULT-partition prerequisites are verified.
+                        4. Suppress with "-- <reason>" only after recording these schema checks; a new empty child alone is insufficient.
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(self::RULE_ID, $normalizedTable.'|'.$action->normalizedSql, $action->actionIndex),
                     suppressionLines: $action->coveredLines(),
                 );
             }
         }
+    }
+
+    private function hasPriorAttachment(MigrationContext $context, string $tableName, int $statementIndex): bool
+    {
+        $normalizedTable = MigrationContext::normalizeTableName($tableName, $context->dialect);
+        foreach ($context->actions() as $action) {
+            if ($action->statementIndex >= $statementIndex) {
+                break;
+            }
+            if (
+                SqlActionType::AttachPartition === $action->type
+                && (null === $action->normalizedTableName || MigrationContext::tablesMayAlias($action->normalizedTableName, $normalizedTable))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private function hasUnanalyzedBoundaryBefore(MigrationContext $context, int $statementIndex): bool

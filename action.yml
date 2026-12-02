@@ -24,13 +24,13 @@ inputs:
     required: false
     default: ''
   fail-level:
-    description: 'Minimum severity that fails CI: critical, high, or warning.'
+    description: 'Optional severity override: critical, high, or warning. Omitted uses project config, then high.'
     required: false
-    default: 'high'
+    default: ''
   format:
-    description: 'Output format: github, text, json, or sarif.'
+    description: 'Optional output format override: github, text, json, or sarif. Omitted uses CLI auto-detection.'
     required: false
-    default: 'github'
+    default: ''
   diff-base:
     description: 'Optional git ref to lint only changed migrations (e.g. origin/main).'
     required: false
@@ -40,7 +40,7 @@ inputs:
     required: false
     default: '.'
   version:
-    description: 'Optional Composer version constraint when auto-installing egircys/doctrine-safe-migrations (e.g. ^0.1).'
+    description: 'Optional Composer version override (for example 0.2.1). Omitted runs the analyzer from this Action ref.'
     required: false
     default: ''
 
@@ -59,57 +59,4 @@ runs:
         INPUT_DIFF_BASE: ${{ inputs.diff-base }}
         INPUT_WORKING_DIRECTORY: ${{ inputs.working-directory }}
         INPUT_VERSION: ${{ inputs.version }}
-      run: |
-        set -euo pipefail
-
-        WORKDIR="${INPUT_WORKING_DIRECTORY:-.}"
-        BIN=""
-
-        if [ -f "$WORKDIR/vendor/bin/doctrine-safe-migrations" ]; then
-          BIN="$(cd "$WORKDIR" && pwd)/vendor/bin/doctrine-safe-migrations"
-        elif [ -f "${GITHUB_ACTION_PATH}/bin/doctrine-safe-migrations" ] && [ -f "${GITHUB_ACTION_PATH}/vendor/autoload.php" ]; then
-          BIN="${GITHUB_ACTION_PATH}/bin/doctrine-safe-migrations"
-        else
-          TOOL_DIR="${RUNNER_TEMP:-/tmp}/doctrine-safe-migrations"
-          mkdir -p "$TOOL_DIR"
-          if [ ! -f "$TOOL_DIR/vendor/bin/doctrine-safe-migrations" ]; then
-            PACKAGE="egircys/doctrine-safe-migrations"
-            if [ -n "${INPUT_VERSION}" ]; then
-              PACKAGE="${PACKAGE}:${INPUT_VERSION}"
-            fi
-            composer --working-dir="$TOOL_DIR" require "$PACKAGE" --no-interaction --no-progress --prefer-dist --quiet
-          fi
-          BIN="$TOOL_DIR/vendor/bin/doctrine-safe-migrations"
-        fi
-
-        ARGS=("check")
-
-        if [ -n "${INPUT_DIALECT}" ]; then
-          ARGS+=("--dialect=${INPUT_DIALECT}")
-        fi
-        if [ -n "${INPUT_CONFIG}" ]; then
-          ARGS+=("--config=${INPUT_CONFIG}")
-        fi
-        if [ -n "${INPUT_BASELINE}" ]; then
-          ARGS+=("--baseline=${INPUT_BASELINE}")
-        fi
-        if [ -n "${INPUT_FAIL_LEVEL}" ]; then
-          ARGS+=("--fail-level=${INPUT_FAIL_LEVEL}")
-        fi
-        if [ -n "${INPUT_FORMAT}" ]; then
-          ARGS+=("--format=${INPUT_FORMAT}")
-        fi
-        if [ -n "${INPUT_DIFF_BASE}" ]; then
-          ARGS+=("--diff-base=${INPUT_DIFF_BASE}")
-        fi
-
-        if [ -n "${INPUT_PATHS}" ]; then
-          while IFS= read -r token; do
-            if [ -n "$token" ]; then
-              ARGS+=("$token")
-            fi
-          done < <(printf '%s\n' "${INPUT_PATHS}" | tr ' ' '\n')
-        fi
-
-        cd "$WORKDIR"
-        php "$BIN" "${ARGS[@]}"
+      run: bash "${GITHUB_ACTION_PATH}/action/run.sh"

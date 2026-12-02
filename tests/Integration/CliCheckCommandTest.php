@@ -32,6 +32,7 @@ final class CliCheckCommandTest extends TestCase
         $decoded = json_decode($jsonTester->getDisplay(), true, 512, \JSON_THROW_ON_ERROR);
         self::assertIsArray($decoded);
         self::assertArrayHasKey('version', $decoded);
+        self::assertSame('0.2.1', $decoded['version']);
         self::assertSame('postgresql', $decoded['dialect']);
         self::assertIsArray($decoded['summary']);
         self::assertSame(1, $decoded['summary']['scannedFiles']);
@@ -70,6 +71,7 @@ final class CliCheckCommandTest extends TestCase
         self::assertIsArray($run['tool']);
         self::assertIsArray($run['tool']['driver']);
         self::assertSame('doctrine-safe-migrations', $run['tool']['driver']['name']);
+        self::assertSame('0.2.1', $run['tool']['driver']['version']);
         self::assertIsArray($run['tool']['driver']['rules']);
         self::assertCount(25, $run['tool']['driver']['rules']);
 

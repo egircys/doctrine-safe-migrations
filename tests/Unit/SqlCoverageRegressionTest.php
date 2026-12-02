@@ -395,7 +395,90 @@ final class SqlCoverageRegressionTest extends TestCase
         self::assertTrue($splitter->split('DELETE FROM users WHERE `id` IS NULL OR id IS NOT NULL', Dialect::MySQL, 'up', 1, 1)[0]->actions[0]->hasIneffectiveWhere);
         self::assertFalse($splitter->split('DELETE FROM users WHERE 1 IS NOT TRUE', Dialect::MySQL, 'up', 1, 1)[0]->actions[0]->hasIneffectiveWhere);
         self::assertFalse($splitter->split('DELETE FROM users WHERE 0 IS NOT FALSE', Dialect::MySQL, 'up', 1, 1)[0]->actions[0]->hasIneffectiveWhere);
-        self::assertFalse($splitter->split('DELETE FROM audit_logs WHERE 1 = 1 ORDER BY id LIMIT 1000', Dialect::MySQL, 'up', 1, 1)[0]->actions[0]->hasIneffectiveWhere);
+        $boundedDelete = $splitter->split('DELETE FROM audit_logs WHERE 1 = 1 ORDER BY id LIMIT 1000', Dialect::MySQL, 'up', 1, 1)[0]->actions[0];
+        self::assertTrue($boundedDelete->hasIneffectiveWhere);
+        self::assertTrue($boundedDelete->hasRowLimit);
+    }
+
+    #[DataProvider('provideDmlRowLimits')]
+    public function testDmlRowLimitsAreIndependentOfWhereAndRequireSupportedSyntax(string $sql, Dialect $dialect, bool $bounded, bool $incomplete): void
+    {
+        $statement = ApplicationFactory::createSqlSplitter()->split($sql, $dialect, 'up', 1, 1)[0];
+
+        self::assertSame($bounded, $statement->actions[0]->hasRowLimit);
+        self::assertSame($incomplete, [] !== $statement->unanalyzedReasons);
+    }
+
+    /**
+     * @return iterable<string, array{string, Dialect, bool, bool}>
+     */
+    public static function provideDmlRowLimits(): iterable
+    {
+        yield 'DELETE without WHERE' => ['DELETE FROM users ORDER BY id LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'DELETE with tautology' => ['DELETE FROM users WHERE TRUE ORDER BY id LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'qualified limit column before DELETE bound' => ['DELETE FROM users WHERE users.limit = 5 LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'quoted limit column before DELETE bound' => ['DELETE FROM users WHERE users.`limit` = 5 LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'qualified limit column before UPDATE bound' => ['UPDATE users SET users.limit = 0 LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'MariaDB qualified limit column before UPDATE bound' => ['UPDATE users SET users.limit = 0 LIMIT 1000', Dialect::MariaDB, true, false];
+        yield 'qualified limit column without a DELETE bound' => ['DELETE FROM users WHERE users.limit = 5', Dialect::MySQL, false, false];
+        yield 'qualified limit column without an UPDATE bound' => ['UPDATE users SET users.limit = 0', Dialect::MySQL, false, false];
+        yield 'UPDATE without WHERE' => ['UPDATE users SET active = 0 ORDER BY id LIMIT 1000', Dialect::MySQL, true, false];
+        yield 'UPDATE with alias and zero limit' => ['UPDATE users AS u SET active = 0 LIMIT 0', Dialect::MySQL, true, false];
+        yield 'DELETE modifiers and qualified name' => ['DELETE LOW_PRIORITY QUICK IGNORE FROM app.users LIMIT 10', Dialect::MySQL, true, false];
+        yield 'DELETE partition' => ['DELETE FROM users PARTITION (p0) LIMIT 10', Dialect::MySQL, true, false];
+        yield 'MariaDB bounded DELETE RETURNING' => ['DELETE FROM users LIMIT 10 RETURNING id', Dialect::MariaDB, true, false];
+        yield 'subquery limit is not an outer bound' => ['UPDATE users SET score = (SELECT score FROM scores LIMIT 1)', Dialect::MySQL, false, false];
+        yield 'nested predicate limit is not an outer bound' => ['DELETE FROM users WHERE id IN (SELECT id FROM old_users LIMIT 10)', Dialect::MySQL, false, false];
+        yield 'outer limit after CTE' => ['WITH ids AS (SELECT id FROM users) UPDATE users SET active = 0 LIMIT 10', Dialect::MySQL, true, false];
+        yield 'negative limit' => ['DELETE FROM users LIMIT -1', Dialect::MySQL, false, true];
+        yield 'fractional limit' => ['DELETE FROM users LIMIT 1.5', Dialect::MySQL, false, true];
+        yield 'unresolved parameter limit' => ['DELETE FROM users LIMIT ?', Dialect::MySQL, false, true];
+        yield 'limit offset syntax is not DML syntax' => ['DELETE FROM users LIMIT 1 OFFSET 2', Dialect::MySQL, false, true];
+        yield 'comma limit syntax is not DML syntax' => ['DELETE FROM users LIMIT 2, 1', Dialect::MySQL, false, true];
+        yield 'duplicate limit' => ['DELETE FROM users LIMIT 1 LIMIT 2', Dialect::MySQL, false, true];
+        yield 'overflow limit' => ['DELETE FROM users LIMIT 18446744073709551616', Dialect::MySQL, false, true];
+        yield 'multi-table DELETE is not exempted' => ['DELETE u FROM users u JOIN tenants t ON t.id = u.tenant_id LIMIT 10', Dialect::MySQL, false, true];
+        yield 'multi-table UPDATE is not exempted' => ['UPDATE users u JOIN tenants t ON t.id = u.tenant_id SET u.active = 0 LIMIT 10', Dialect::MySQL, false, true];
+        yield 'conditional limit is not a bound' => ['DELETE FROM users /*!80000 LIMIT 10 */', Dialect::MySQL, false, true];
+        yield 'PostgreSQL DELETE has no LIMIT clause' => ['DELETE FROM users WHERE TRUE LIMIT 10', Dialect::PostgreSQL, false, true];
+        yield 'MySQL DELETE RETURNING is unsupported' => ['DELETE FROM users LIMIT 10 RETURNING id', Dialect::MySQL, false, true];
+        yield 'limit literal text is not a clause' => ["DELETE FROM users WHERE name = 'LIMIT 10'", Dialect::MySQL, false, false];
+    }
+
+    #[DataProvider('provideExactConstantPredicates')]
+    public function testConstantPredicatesPreserveExactNumbersAndAvoidUnknownCoercions(string $predicate, bool $tautological): void
+    {
+        $statement = ApplicationFactory::createSqlSplitter()->split('DELETE FROM users WHERE '.$predicate, Dialect::MySQL, 'up', 1, 1)[0];
+
+        self::assertSame($tautological, $statement->actions[0]->hasIneffectiveWhere);
+    }
+
+    /**
+     * @return iterable<string, array{string, bool}>
+     */
+    public static function provideExactConstantPredicates(): iterable
+    {
+        yield 'neighboring integers beyond float precision differ' => ['9007199254740992 <> 9007199254740993', true];
+        yield 'neighboring integers beyond float precision are not equal' => ['9007199254740992 = 9007199254740993', false];
+        yield 'large integers compare in decimal' => ['9223372036854775808 > 9223372036854775807', true];
+        yield 'negative large integer ordering' => ['-9007199254740993 < -9007199254740992', true];
+        yield 'signed zero equals zero' => ['-0.000 = +0', true];
+        yield 'leading and fractional zeros normalize exactly' => ['0001.230000 = +1.23', true];
+        yield 'decimal neighbor beyond float precision' => ['1.00000000000000001 > 1.00000000000000000', true];
+        yield 'fractional padding' => ['1.2 < 1.23', true];
+        yield 'negative fractional padding' => ['-1.2 > -1.23', true];
+        yield 'different integer lengths' => ['100 > 99', true];
+        yield 'different signs' => ['-1 < 0', true];
+        yield 'null safe comparison normalizes decimal' => ['1.00 <=> 1', true];
+        yield 'nonzero exact fraction is true' => ['0.000000000000000000000000000001', true];
+        yield 'approximate exponent is not guessed' => ['1e1000 = 2e1000', false];
+        yield 'different strings depend on collation' => ["'a' <> 'A'", false];
+        yield 'different string ordering depends on collation' => ["'a' > 'A'", false];
+        yield 'identical strings are equal' => ["'a' = 'a'", true];
+        yield 'different escaping is not guessed' => ["'\\n' = 'n'", false];
+        yield 'mixed numeric string coercion is not guessed' => ["'1' = 1", false];
+        yield 'unary exclamation does not negate an entire comparison' => ['!2 = 1', false];
+        yield 'explicit parenthesized exclamation' => ['!(2 = 1)', true];
     }
 
     public function testAdversarialSqlEdgeCasesAreParsedAccurately(): void

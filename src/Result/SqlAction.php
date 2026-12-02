@@ -72,6 +72,7 @@ final readonly class SqlAction
         public ?string $conditionalAlgorithm = null,
         public ?string $conditionalLock = null,
         public bool $isOnOnly = false,
+        public bool $hasRowLimit = false,
     ) {
     }
 

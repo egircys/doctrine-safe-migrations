@@ -6,6 +6,7 @@ namespace Egircys\DoctrineSafeMigrations\Ast;
 
 use Egircys\DoctrineSafeMigrations\Ast\Model\ExtractedMigration;
 use Egircys\DoctrineSafeMigrations\Ast\Model\ExtractedSqlCall;
+use Egircys\DoctrineSafeMigrations\Ast\Model\MigrationPropertyReferences;
 use Egircys\DoctrineSafeMigrations\Exception\MigrationParseException;
 use PhpParser\Error;
 use PhpParser\Node;
@@ -100,7 +101,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
         $nameTraverser->addVisitor(new NameResolver());
         $resolvedAst = $nameTraverser->traverse($ast);
 
-        $migrationClass = $this->findMigrationClass($resolvedAst);
+        $migrationClass = $this->findMigrationClass($resolvedAst, $filePath);
         if (!$migrationClass instanceof Class_) {
             return null;
         }
@@ -109,9 +110,10 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
             ?? $migrationClass->name?->toString()
             ?? 'AnonymousMigration';
 
+        $hasUnexaminedParent = !$this->hasDoctrineMigrationParent($migrationClass);
         $transactionalState = $this->resolveTransactionalState($migrationClass);
         $traitUses = $migrationClass->getTraitUses();
-        if ([] !== $traitUses && TransactionalState::DefaultTrue === $transactionalState) {
+        if (($hasUnexaminedParent || [] !== $traitUses) && TransactionalState::DefaultTrue === $transactionalState) {
             $transactionalState = TransactionalState::Unknown;
         }
 
@@ -130,6 +132,15 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
         }
 
         $sqlCalls = [];
+        if ($hasUnexaminedParent) {
+            $sqlCalls[] = ExtractedSqlCall::unanalyzed(
+                method: 'class',
+                startLine: $migrationClass->getStartLine(),
+                endLine: $migrationClass->getStartLine(),
+                expression: 'extends '.($migrationClass->extends?->toString() ?? '<unknown>'),
+                reason: 'Migration extends a custom or unresolved base class; inherited execution, overrides, and transaction behavior cannot be fully analyzed from this class alone.',
+            );
+        }
         foreach ($traitUses as $traitUse) {
             $sqlCalls[] = ExtractedSqlCall::unanalyzed(
                 method: 'class',
@@ -139,6 +150,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 reason: 'Migration class uses a trait; trait methods or overrides (preUp, up, postUp, isTransactional) cannot be statically analyzed from this file alone.',
             );
         }
+        $properties = new MigrationPropertyReferences();
         foreach (self::INSPECTED_METHODS as $lowerName) {
             if (!isset($methodsByLowerName[$lowerName])) {
                 continue;
@@ -151,7 +163,9 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 'postup' => 'postUp',
             };
 
-            foreach ($this->extractAddSqlCalls($method, $canonicalName) as $call) {
+            $extracted = $this->extractAddSqlCalls($method, $canonicalName, $properties);
+            $properties = $extracted['properties'];
+            foreach ($extracted['calls'] as $call) {
                 $sqlCalls[] = $call;
             }
         }
@@ -172,37 +186,69 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
     /**
      * @param array<Node> $nodes
      */
-    private function findMigrationClass(array $nodes): ?Class_
+    private function findMigrationClass(array $nodes, string $filePath): ?Class_
     {
-        $visitor = new class extends NodeVisitorAbstract {
-            public ?Class_ $found = null;
-
-            public function enterNode(Node $node): ?int
-            {
-                if (!$node instanceof Class_ || !$node->extends instanceof Name) {
-                    return null;
-                }
-
-                $parentName = strtolower($node->extends->toString());
-                if (
-                    'doctrine\\migrations\\abstractmigration' === $parentName
-                    || 'abstractmigration' === $parentName
-                    || str_ends_with($parentName, '\\abstractmigration')
-                ) {
-                    $this->found = $node;
-
-                    return NodeVisitor::STOP_TRAVERSAL;
-                }
-
-                return null;
+        $classes = (new NodeFinder())->findInstanceOf($nodes, Class_::class);
+        /** @var array<string, Class_> $classesByName */
+        $classesByName = [];
+        foreach ($classes as $class) {
+            if (null !== $class->name) {
+                $classesByName[strtolower($class->namespacedName?->toString() ?? $class->name->toString())] = $class;
             }
-        };
+        }
 
-        $traverser = new NodeTraverser();
-        $traverser->addVisitor($visitor);
-        $traverser->traverse($nodes);
+        $fileClassName = pathinfo($filePath, \PATHINFO_FILENAME);
+        $candidates = [];
+        $versionCandidates = [];
+        foreach ($classes as $class) {
+            if ($class->isAbstract() || null === $class->name || !$class->extends instanceof Name) {
+                continue;
+            }
+            $isKnownMigration = $this->hasKnownMigrationAncestor($class, $classesByName);
+            $isCandidate = str_starts_with($class->name->toString(), 'Version')
+                || str_starts_with($fileClassName, 'Version')
+                || str_ends_with(strtolower($class->extends->toString()), '\\abstractmigration');
+            if (!$isKnownMigration && !$isCandidate) {
+                continue;
+            }
+            if ($class->name->toString() === $fileClassName) {
+                return $class;
+            }
+            if (str_starts_with($class->name->toString(), 'Version')) {
+                $versionCandidates[] = $class;
+            } else {
+                $candidates[] = $class;
+            }
+        }
 
-        return $visitor->found;
+        return $versionCandidates[0] ?? $candidates[0] ?? null;
+    }
+
+    private function hasDoctrineMigrationParent(Class_ $class): bool
+    {
+        return $class->extends instanceof Name
+            && 'doctrine\\migrations\\abstractmigration' === strtolower($class->extends->toString());
+    }
+
+    /**
+     * @param array<string, Class_> $classesByName
+     */
+    private function hasKnownMigrationAncestor(Class_ $class, array $classesByName): bool
+    {
+        $seen = [];
+        while ($class->extends instanceof Name) {
+            if ($this->hasDoctrineMigrationParent($class)) {
+                return true;
+            }
+            $parentName = strtolower($class->extends->toString());
+            if (isset($seen[$parentName]) || !isset($classesByName[$parentName])) {
+                return false;
+            }
+            $seen[$parentName] = true;
+            $class = $classesByName[$parentName];
+        }
+
+        return false;
     }
 
     private function resolveTransactionalState(Class_ $class): TransactionalState
@@ -242,12 +288,12 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
     }
 
     /**
-     * @return list<ExtractedSqlCall>
+     * @return array{calls: list<ExtractedSqlCall>, properties: MigrationPropertyReferences}
      */
-    private function extractAddSqlCalls(ClassMethod $method, string $methodName): array
+    private function extractAddSqlCalls(ClassMethod $method, string $methodName, MigrationPropertyReferences $properties): array
     {
         if (null === $method->stmts) {
-            return [];
+            return ['calls' => [], 'properties' => $properties];
         }
 
         $schemaParameter = $method->params[0]->var ?? null;
@@ -255,7 +301,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
             ? $schemaParameter->name
             : null;
 
-        $visitor = new class($methodName, $this->stringEvaluator, $this->prettyPrinter, $schemaVariable) extends NodeVisitorAbstract {
+        $visitor = new class($methodName, $this->stringEvaluator, $this->prettyPrinter, $schemaVariable, $properties) extends NodeVisitorAbstract {
             private const NON_SQL_MIGRATION_METHODS = [
                 'abortif', 'skipif', 'warnif', 'write', 'getdescription', 'istransactional',
                 'getsql', 'isfrozen', 'freeze', 'getconnection',
@@ -266,6 +312,18 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 'insert', 'update', 'delete', 'transactional', 'begintransaction', 'commit',
                 'rollback', 'setautocommit', 'createsavepoint', 'releasesavepoint', 'rollbacksavepoint',
                 'setnesttransactionswithsavepoints', 'settransactionisolation',
+            ];
+
+            private const DATABASE_RESULT_METHODS = [
+                'fetchone', 'fetchassociative', 'fetchnumeric', 'fetchallnumeric', 'fetchallassociative',
+                'fetchallkeyvalue', 'fetchallassociativeindexed', 'fetchfirstcolumn',
+                'iteratenumeric', 'iterateassociative', 'iteratekeyvalue', 'iterateassociativeindexed', 'iteratecolumn',
+                'fetchcolumn', 'fetcharray', 'fetchassoc', 'fetchall',
+            ];
+
+            private const SCHEMA_COLLECTION_METHODS = [
+                'gettables', 'getcolumns', 'getindexes', 'getforeignkeys', 'getsequences',
+                'listtables', 'listtablecolumns', 'listtableindexes', 'listtableforeignkeys', 'listsequences',
             ];
 
             private const DYNAMIC_CALLBACK_FUNCTIONS = ['call_user_func', 'call_user_func_array', 'forward_static_call', 'forward_static_call_array'];
@@ -311,6 +369,9 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
             private array $schemaProperties = [];
 
             /** @var array<string, true> */
+            private array $schemaCollectionProperties = [];
+
+            /** @var array<string, true> */
             private array $migrationProperties = [];
 
             /** @var array<string, true> */
@@ -333,11 +394,28 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 private readonly StaticStringEvaluator $evaluator,
                 private readonly Standard $printer,
                 ?string $schemaVariable,
+                MigrationPropertyReferences $properties,
             ) {
+                $this->connectionProperties = $properties->connections;
+                $this->schemaProperties = $properties->schemas;
+                $this->schemaCollectionProperties = $properties->schemaCollections;
+                $this->migrationProperties = $properties->migrations;
+                $this->sqlCallableProperties = $properties->sqlCallables;
                 if (null !== $schemaVariable) {
                     $this->schemaVariables[$schemaVariable] = true;
                     $this->objectReferenceVariables[$schemaVariable] = true;
                 }
+            }
+
+            public function propertyReferences(): MigrationPropertyReferences
+            {
+                return new MigrationPropertyReferences(
+                    connections: $this->connectionProperties,
+                    schemas: $this->schemaProperties,
+                    schemaCollections: $this->schemaCollectionProperties,
+                    migrations: $this->migrationProperties,
+                    sqlCallables: $this->sqlCallableProperties,
+                );
             }
 
             public function enterNode(Node $node): ?int
@@ -364,6 +442,10 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
 
                 if ($node instanceof Assign || $node instanceof AssignRef) {
                     $this->recordAssignmentAlias($node->var, $node->expr);
+                }
+
+                if ($node instanceof Foreach_ && $this->isSchemaCollection($node->expr)) {
+                    $this->recordSchemaElement($node->valueVar);
                 }
 
                 if ($node instanceof New_) {
@@ -476,6 +558,9 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                     if ($this->isSchemaExpression($expression)) {
                         $this->schemaProperties[$prop] = true;
                     }
+                    if ($this->isSchemaCollection($expression)) {
+                        $this->schemaCollectionProperties[$prop] = true;
+                    }
                     if ($this->isMigrationReference($expression)) {
                         $this->migrationProperties[$prop] = true;
                     }
@@ -508,6 +593,9 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 }
                 if ($this->isSchemaExpression($expression)) {
                     $this->schemaVariables[$variable] = true;
+                }
+                if ($this->isSchemaCollection($expression)) {
+                    $this->schemaContainerVariables[$variable] = true;
                 }
                 if ($this->isMigrationReference($expression)) {
                     $this->migrationVariables[$variable] = true;
@@ -765,12 +853,80 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                     ) {
                         return 'Direct schema modification cannot be statically analyzed; use addSql() for analyzable SQL.';
                     }
-                    if ($this->isConnectionExpression($node->var) && (null === $name || \in_array($name, self::DATABASE_EXECUTION_METHODS, true))) {
-                        return 'Direct database execution cannot be statically analyzed; use addSql() for analyzable SQL.';
+                    if ($this->isConnectionExpression($node->var)) {
+                        if (null === $name || \in_array($name, self::DATABASE_EXECUTION_METHODS, true)) {
+                            return 'Direct database execution cannot be statically analyzed; use addSql() for analyzable SQL.';
+                        }
+                        if (\in_array($name, self::DATABASE_RESULT_METHODS, true) && !$this->isLiteralReadQuery($node)) {
+                            return 'Database fetch/iterate methods execute their SQL; this query is not a proven literal-only read and must be reviewed.';
+                        }
                     }
                 }
 
                 return null;
+            }
+
+            private function isLiteralReadQuery(MethodCall|NullsafeMethodCall $node): bool
+            {
+                if ($node->isFirstClassCallable()) {
+                    return false;
+                }
+                $args = $node->getArgs();
+                $query = null;
+                foreach ($args as $index => $arg) {
+                    if ($arg->unpack) {
+                        return false;
+                    }
+                    if ((0 === $index && null === $arg->name) || ($arg->name instanceof Identifier && \in_array(strtolower($arg->name->toString()), ['query', 'sql'], true))) {
+                        $query = $this->evaluator->evaluate($arg->value);
+                    }
+                }
+                if (null === $query) {
+                    return false;
+                }
+
+                // A SELECT prefix is insufficient: functions, writable CTEs and extra statements can write.
+                // Deliberately allow only scalar literal probes, without dialect-dependent string escaping.
+                $literal = "(?:[+-]?[0-9]+(?:\\.[0-9]+)?|NULL|TRUE|FALSE|'(?:[^'\\\\]|'')*')";
+                $projection = $literal.'(?:\\s+AS\\s+[a-z_][a-z0-9_]*)?';
+
+                return 1 === preg_match('/\\ASELECT\\s+'.$projection.'(?:\\s*,\\s*'.$projection.')*\\s*;?\\s*\\z/iD', trim($query));
+            }
+
+            private function isSchemaCollection(Expr $expression): bool
+            {
+                if ($expression instanceof Variable && \is_string($expression->name)) {
+                    return isset($this->schemaContainerVariables[$expression->name]);
+                }
+                if ($expression instanceof PropertyFetch || $expression instanceof NullsafePropertyFetch) {
+                    return $this->isMigrationReference($expression->var)
+                        && $expression->name instanceof Identifier
+                        && isset($this->schemaCollectionProperties[$expression->name->toString()]);
+                }
+                if ($expression instanceof MethodCall || $expression instanceof NullsafeMethodCall) {
+                    return !$expression->isFirstClassCallable()
+                        && $this->isSchemaExpression($expression->var)
+                        && \in_array($this->methodName($expression->name), self::SCHEMA_COLLECTION_METHODS, true);
+                }
+                if ($expression instanceof Array_) {
+                    foreach ($expression->items as $item) {
+                        if ($this->isSchemaExpression($item->value)) {
+                            return true;
+                        }
+                    }
+                }
+
+                return false;
+            }
+
+            private function recordSchemaElement(Expr $target): void
+            {
+                if ($target instanceof Variable && \is_string($target->name)) {
+                    $this->schemaVariables[$target->name] = true;
+                    $this->objectReferenceVariables[$target->name] = true;
+                } elseif ($target instanceof PropertyFetch && $this->isMigrationReference($target->var) && $target->name instanceof Identifier) {
+                    $this->schemaProperties[$target->name->toString()] = true;
+                }
             }
 
             private function isMigrationReference(Expr $expression): bool
@@ -939,6 +1095,6 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
         $traverser->addVisitor($visitor);
         $traverser->traverse($method->stmts);
 
-        return $visitor->calls;
+        return ['calls' => $visitor->calls, 'properties' => $visitor->propertyReferences()];
     }
 }

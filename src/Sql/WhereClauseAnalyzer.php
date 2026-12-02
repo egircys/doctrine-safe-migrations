@@ -40,40 +40,12 @@ final readonly class WhereClauseAnalyzer
      */
     public function isProvablyTautological(array $queryTokens, Dialect $dialect = Dialect::PostgreSQL): bool
     {
-        if ($dialect->isMysqlFamily() && $this->hasTopLevelKeyword($queryTokens, 'LIMIT')) {
-            // MySQL/MariaDB batched writes (e.g. WHERE 1 = 1 ORDER BY id LIMIT 1000) are row-bounded by LIMIT.
-            return false;
-        }
-
         $predicate = $this->extractWherePredicate($queryTokens);
         if ([] === $predicate) {
             return false;
         }
 
         return 'true' === $this->evaluateOr($predicate, $dialect);
-    }
-
-    /**
-     * @param list<Token> $tokens
-     */
-    private function hasTopLevelKeyword(array $tokens, string $keyword): bool
-    {
-        $depth = 0;
-        foreach ($tokens as $token) {
-            if (TokenType::LParen === $token->type) {
-                ++$depth;
-                continue;
-            }
-            if (TokenType::RParen === $token->type) {
-                $depth = max(0, $depth - 1);
-                continue;
-            }
-            if (0 === $depth && !$token->isConditional && $token->isKeyword($keyword)) {
-                return true;
-            }
-        }
-
-        return false;
     }
 
     /**
@@ -247,7 +219,13 @@ final readonly class WhereClauseAnalyzer
         }
 
         if ($dialect->isMysqlFamily() && TokenType::Operator === $stripped[0]->type && '!' === $stripped[0]->value && \count($stripped) > 1) {
-            return $this->negate($this->evaluateUnary(\array_slice($stripped, 1), $dialect));
+            $operand = \array_slice($stripped, 1);
+            // ! binds more tightly than comparisons; do not treat !a = b as !(a = b).
+            if (!$this->hasWrappingParentheses($operand) && null === $this->parseConstantLiteral($operand)) {
+                return null;
+            }
+
+            return $this->negate($this->evaluateUnary($operand, $dialect));
         }
 
         return $this->evaluateAtom($stripped, $dialect);
@@ -286,7 +264,7 @@ final readonly class WhereClauseAnalyzer
         if (null !== $singleLiteral) {
             return match ($singleLiteral['kind']) {
                 'bool' => $singleLiteral['value'] ? 'true' : 'false',
-                'number' => 0.0 !== $singleLiteral['value'] ? 'true' : 'false',
+                'number' => '0' !== $singleLiteral['value'] ? 'true' : 'false',
                 'null' => 'unknown',
                 default => null,
             };
@@ -343,11 +321,6 @@ final readonly class WhereClauseAnalyzer
             if ('null' === $left['kind'] || 'null' === $right['kind']) {
                 return 'false';
             }
-            if ($left['kind'] !== $right['kind']) {
-                return null;
-            }
-
-            return $left['value'] === $right['value'] ? 'true' : 'false';
         }
 
         if ('null' === $left['kind'] || 'null' === $right['kind']) {
@@ -359,13 +332,28 @@ final readonly class WhereClauseAnalyzer
             return null;
         }
 
+        if ('string' === $left['kind'] && 'string' === $right['kind']) {
+            // Different literals can compare equally under the server's collation. Only
+            // identical SQL spelling establishes equality without knowing that setting.
+            if ($left['value'] !== $right['value']) {
+                return null;
+            }
+            $comparison = 0;
+        } elseif ('number' === $left['kind'] && 'number' === $right['kind']) {
+            $comparison = $this->compareExactNumbers($left['value'], $right['value']);
+        } elseif ('bool' === $left['kind'] && 'bool' === $right['kind']) {
+            $comparison = $left['value'] <=> $right['value'];
+        } else {
+            return null;
+        }
+
         $boolResult = match ($opInfo['operator']) {
-            '=' => $left['value'] === $right['value'],
-            '<>', '!=' => $left['value'] !== $right['value'],
-            '<' => $left['value'] < $right['value'],
-            '<=' => $left['value'] <= $right['value'],
-            '>' => $left['value'] > $right['value'],
-            '>=' => $left['value'] >= $right['value'],
+            '=', '<=>' => 0 === $comparison,
+            '<>', '!=' => 0 !== $comparison,
+            '<' => $comparison < 0,
+            '<=' => $comparison <= 0,
+            '>' => $comparison > 0,
+            '>=' => $comparison >= 0,
             default => null,
         };
 
@@ -373,14 +361,14 @@ final readonly class WhereClauseAnalyzer
     }
 
     /**
-     * @param array{kind: 'bool', value: bool}|array{kind: 'number', value: float}|array{kind: 'string', value: string}|array{kind: 'null', value: null} $literal
+     * @param array{kind: 'bool', value: bool}|array{kind: 'number', value: string}|array{kind: 'string', value: string}|array{kind: 'null', value: null} $literal
      */
     private function literalAsBoolean(array $literal, Dialect $dialect): ?bool
     {
         return match ($literal['kind']) {
             'bool' => $literal['value'],
             'null' => false,
-            'number' => $dialect->isMysqlFamily() ? 0.0 !== $literal['value'] : null,
+            'number' => $dialect->isMysqlFamily() ? '0' !== $literal['value'] : null,
             default => null,
         };
     }
@@ -442,7 +430,7 @@ final readonly class WhereClauseAnalyzer
     /**
      * @param list<Token> $tokens
      *
-     * @return array{kind: 'bool', value: bool}|array{kind: 'number', value: float}|array{kind: 'string', value: string}|array{kind: 'null', value: null}|null
+     * @return array{kind: 'bool', value: bool}|array{kind: 'number', value: string}|array{kind: 'string', value: string}|array{kind: 'null', value: null}|null
      */
     private function parseConstantLiteral(array $tokens): ?array
     {
@@ -460,10 +448,12 @@ final readonly class WhereClauseAnalyzer
                 return ['kind' => 'null', 'value' => null];
             }
             if (TokenType::Number === $token->type) {
-                return ['kind' => 'number', 'value' => (float) $token->value];
+                $number = $this->normalizeExactNumber($token->value);
+
+                return null === $number ? null : ['kind' => 'number', 'value' => $number];
             }
             if (TokenType::StringLiteral === $token->type) {
-                return ['kind' => 'string', 'value' => $token->value];
+                return ['kind' => 'string', 'value' => $token->raw];
             }
 
             return null;
@@ -475,12 +465,50 @@ final readonly class WhereClauseAnalyzer
             && ('-' === $tokens[0]->value || '+' === $tokens[0]->value)
             && TokenType::Number === $tokens[1]->type
         ) {
-            $num = (float) $tokens[1]->value;
+            $number = $this->normalizeExactNumber($tokens[0]->value.$tokens[1]->value);
 
-            return ['kind' => 'number', 'value' => '-' === $tokens[0]->value ? -$num : $num];
+            return null === $number ? null : ['kind' => 'number', 'value' => $number];
         }
 
         return null;
+    }
+
+    private function normalizeExactNumber(string $number): ?string
+    {
+        if (1 !== preg_match('/^([+-]?)([0-9]+)(?:\.([0-9]+))?$/D', $number, $parts)) {
+            return null;
+        }
+
+        $integer = ltrim($parts[2], '0');
+        $integer = '' === $integer ? '0' : $integer;
+        $fraction = rtrim($parts[3] ?? '', '0');
+        $negative = '-' === $parts[1] && ('0' !== $integer || '' !== $fraction);
+
+        return ($negative ? '-' : '').$integer.('' === $fraction ? '' : '.'.$fraction);
+    }
+
+    private function compareExactNumbers(string $left, string $right): int
+    {
+        $leftNegative = str_starts_with($left, '-');
+        $rightNegative = str_starts_with($right, '-');
+        if ($leftNegative !== $rightNegative) {
+            return $leftNegative ? -1 : 1;
+        }
+
+        $leftParts = explode('.', ltrim($left, '-'), 2);
+        $rightParts = explode('.', ltrim($right, '-'), 2);
+        $comparison = \strlen($leftParts[0]) <=> \strlen($rightParts[0]);
+        if (0 === $comparison) {
+            $comparison = strcmp($leftParts[0], $rightParts[0]);
+        }
+        if (0 === $comparison) {
+            $leftFraction = $leftParts[1] ?? '';
+            $rightFraction = $rightParts[1] ?? '';
+            $length = max(\strlen($leftFraction), \strlen($rightFraction));
+            $comparison = strcmp(str_pad($leftFraction, $length, '0'), str_pad($rightFraction, $length, '0'));
+        }
+
+        return $leftNegative ? -$comparison : $comparison;
     }
 
     /**

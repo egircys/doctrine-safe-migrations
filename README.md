@@ -77,9 +77,9 @@ return Config::create()
 
 ---
 
-## GitHub Actions (5-Line PR Workflow)
+## GitHub Actions
 
-Use the reusable composite action directly - if `vendor/bin/doctrine-safe-migrations` is not installed in your repository, the action installs it into an isolated `$RUNNER_TEMP` directory without modifying your `composer.lock` or `vendor/`:
+The composite action runs the analyzer source from the selected Action Git ref. It installs runtime dependencies in a fresh `$RUNNER_TEMP` directory for each invocation, without modifying your project's `composer.lock` or `vendor/`. A project-installed analyzer cannot silently replace the selected version. PHP 8.2+ and Composer 2 must be available on the runner:
 
 ```yaml
 name: Safe Migrations
@@ -92,12 +92,22 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - uses: egircys/doctrine-safe-migrations@v0.1
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.2'
+          tools: composer:v2
+      - uses: egircys/doctrine-safe-migrations@v0.2.1
         with:
           diff-base: origin/${{ github.base_ref }}
 ```
 
-Available action inputs: `paths`, `dialect`, `config`, `baseline`, `fail-level` (default `high`), `format` (default `github`), `diff-base`, `working-directory` (default `.`), and `version`.
+Available action inputs: `paths`, `dialect`, `config`, `baseline`, `fail-level`, `format`, `diff-base`, `working-directory` (default `.`), and `version`.
+
+Omitted inputs preserve CLI configuration and auto-detection: `fail-level` uses the project's configured threshold, then `high`; `format` automatically uses GitHub annotations on GitHub Actions. Explicit inputs override these values. Configure `->withFailOnUnanalyzed(true)` in `doctrine-safe-migrations.php` to block incomplete analysis.
+
+For reproducible analyzer code, pin `uses:` to a reviewed commit SHA. Omitting `version` runs that checkout, including an unreleased commit. An explicit `version: '0.2.1'` instead installs that Composer release and is honored even when another version is already present in the project or a previous Action invocation. Composer version ranges are accepted but resolve according to the range; third-party runtime dependencies are still resolved within the package's declared constraints. Projects requiring an entirely locked dependency graph can install through their own `composer.lock` and run the CLI directly.
+
+The isolated Action does not load the project's Composer autoloader. Define custom rules in the configuration file or explicitly require their definition files. For custom rules that depend on the project's Composer autoloading or dependencies, use the project-installed CLI. This avoids mixing the selected analyzer with another installed analyzer or dependency version.
 
 For GitHub Code Scanning, pass `--format=sarif > safe-migrations.sarif` and upload with `github/codeql-action/upload-sarif@v3`.
 
@@ -164,10 +174,16 @@ The analyzer checks recognized SQL operations and reports identifiable gaps in a
 - Each `UPDATE` or `DELETE` inside a writable CTE is checked in its own scope. An outer `WHERE` does not bound a different inner operation, and provably always-true predicates under SQL three-valued logic (such as `WHERE 1 = 1`, `WHERE TRUE`, `WHERE id = 5 OR 1 = 1`, `WHERE 1 <=> 1`, or `WHERE col IS NULL OR col IS NOT NULL`) are treated as unbounded (while selective conjunctions like `WHERE 1 = 1 AND id = 42`, `WHERE NOT NULL`, `WHERE col = col`, and MySQL/MariaDB `LIMIT`-bounded statements remain bounded).
 - Unsupported statements, procedural SQL, unparsed `ALTER TABLE` clauses, `CREATE TABLE ... INHERITS`, malformed token boundaries, session/autocommit changes (including `SET @@autocommit` and multi-assignment `SET`), and unmodeled table-populating query forms produce `analysis.unanalyzed-sql`. Benign metadata statements (`COMMENT ON ...`, `CREATE/ALTER/DROP SEQUENCE`) are recognized without spurious warnings, and recognized sibling operations still produce their own findings.
 - Local helpers, migration class traits (`use SomeTrait;`), `$this->sm` schema manager mutations, constructors (`new`) and external calls receiving migration/database/schema references (directly, by reference, via `$this->prop`, or inside arrays/ternaries/coalesces), and identifiable SQL-capable callback invocations (including `->__invoke()`, `->call()`, and array-indexed callables) are reported for manual review. Helper and trait bodies are not expanded. Stored callable bodies do not establish that their SQL executes.
+- DBAL query-taking fetch/iterate convenience methods are execution paths too: returning rows does not establish that SQL is read-only. Unexamined calls produce `analysis.unanalyzed-sql`; only a narrow set of literal-only SELECT probes is exempt. Connection/schema property aliases are retained conservatively across `preUp()`, `up()`, and `postUp()`, and known schema collections propagate their element references through `foreach`.
+- Discovered migration candidates with custom or unresolved parent classes produce incomplete-analysis diagnostics instead of silently disappearing from the report. Locally visible SQL is still checked, but inherited implementations are not loaded or executed.
 - SQL in branches or loops is checked for possible hazards, but conditional statements cannot establish protective facts. This is conservative single-file syntactic analysis, not whole-program PHP control-flow analysis, and does not inspect runtime database versions, storage engines, `sql_mode`, `foreign_key_checks`, table sizes, or Doctrine's `all_or_nothing` runner configuration.
 - On PostgreSQL, multiple semicolon-separated statements inside a single `$this->addSql("stmt1; stmt2")` call execute in an implicit transaction block even when `isTransactional()` returns `false`. Both `CONCURRENTLY` statements and `ADD ... NOT VALID` followed by `VALIDATE CONSTRAINT` inside the same multi-statement `addSql()` call are flagged accordingly.
 
 New-table exemptions require an unconditional, fully understood creation of the same object. `CREATE TABLE IF NOT EXISTS` cannot establish that the object is new. Unknown SQL, conflicting identity changes, and uncertain execution prevent that proof. A new table populated by an `INSERT` (or query-populated `CREATE TABLE`) retains its identity as newly created for non-data-dependent index locks, but is no longer assumed empty for `ADD COLUMN ... NOT NULL`, `SET NOT NULL`, PostgreSQL blocking constraints/rewrites, or MySQL/MariaDB `UNIQUE` index checks.
+
+External schema prerequisites require review. `CREATE INDEX ... ON ONLY` on an existing target does not prove that the target is a partitioned parent; `PRIMARY KEY USING INDEX` does not prove that every index column is already NOT NULL. These operations produce targeted findings unless covered by a proven new-table exemption or an explicit reviewed suppression. For `ATTACH PARTITION`, a new empty child alone is insufficient: an existing DEFAULT partition may still require scanning. The automatic exemption requires both parent and child to be new and empty, with no earlier attachment to that parent. Later attachments require review of the partition hierarchy.
+
+MySQL/MariaDB compatibility failures are checked independently of new-table locking exemptions. An empty table does not make an incompatible algorithm/lock combination or foreign-key algorithm valid. Supported single-table MySQL/MariaDB `LIMIT` clauses bound DML independently of whether a WHERE clause exists. Exact integer/decimal constants retain their precision; comparisons whose coercion or collation cannot be established are left unknown instead of being claimed as proofs.
 
 PostgreSQL quoted case and schema qualification are preserved. MySQL/MariaDB identifier case is preserved conservatively because server settings can make table names case-sensitive. Case-only edits can therefore produce new baseline fingerprints.
 
@@ -178,6 +194,8 @@ Suppressing an incomplete-analysis warning records a manual review; it does not 
 ### Upgrading Baselines
 
 Baseline format **2** uses fingerprints that preserve object identity. Format 1 and unversioned baselines are rejected instead of silently reusing approvals created by older normalization. Adding new rules or hardening existing rules can also surface previously missed hazards on existing migrations.
+
+Version 0.2.1 retains baseline format 2 and the existing rule IDs/severities. Its tighter execution coverage and exemptions can produce additional findings. Review them before accepting any baseline changes; a baseline upgrade is not required merely to install 0.2.1. See [CHANGELOG.md](CHANGELOG.md) for the patch scope.
 
 Review current findings before regenerating a baseline:
 
@@ -271,21 +289,21 @@ return Config::create()
 | `generic.drop-column` | `CRITICAL` | `ALTER TABLE ... DROP [COLUMN]` breaks Doctrine ORM hydration before old containers drain |
 | `generic.rename-table-or-column` | `HIGH` | `RENAME TABLE`, `ALTER TABLE ... RENAME [TO\|COLUMN]`, or MySQL `CHANGE` renaming a column |
 | `generic.truncate-table` | `CRITICAL` | `TRUNCATE [TABLE]` wipes data irreversibly under an exclusive lock |
-| `generic.unbounded-dml` | `CRITICAL` (`DELETE`) / `HIGH` (`UPDATE`) | `DELETE` or `UPDATE` without its own top-level `WHERE` (or with a provably always-true `WHERE` predicate), including operations inside writable CTEs |
+| `generic.unbounded-dml` | `CRITICAL` (`DELETE`) / `HIGH` (`UPDATE`) | `DELETE` or `UPDATE` without its own top-level `WHERE` (or with a provably always-true `WHERE` predicate), including operations inside writable CTEs; supported single-table MySQL/MariaDB `LIMIT` bounds apply with or without WHERE |
 
 ### PostgreSQL Rules (`--dialect=postgresql`)
 
 | Rule ID | Severity | What It Detects |
 |---|---|---|
-| `pg.create-index-not-concurrent` | `HIGH` | `CREATE [UNIQUE] INDEX`, `DROP INDEX`, or `REINDEX` without `CONCURRENTLY` (exempt for `CREATE INDEX ... ON ONLY` partitioned parents and tables created earlier in the same migration) |
+| `pg.create-index-not-concurrent` | `HIGH` | `CREATE [UNIQUE] INDEX`, `DROP INDEX`, or `REINDEX` without `CONCURRENTLY`; proven new tables are exempt, while `ON ONLY` on an existing target requires review of the partitioned-parent prerequisite |
 | `pg.concurrent-in-transaction` | `CRITICAL` | `CONCURRENTLY` statements prohibited in transactions (`CREATE/DROP INDEX`, `REINDEX`, `DETACH PARTITION`) when `isTransactional()` is not `false` or inside a multi-statement `addSql()` call (allows `REFRESH MATERIALIZED VIEW CONCURRENTLY`) |
 | `pg.add-foreign-key-without-not-valid` | `HIGH` | `ADD CONSTRAINT ... FOREIGN KEY` (or inline `REFERENCES`) without `NOT VALID` |
-| `pg.blocking-constraint` | `HIGH` | `ADD CONSTRAINT ... CHECK` without `NOT VALID`, `UNIQUE`/`PRIMARY KEY` without `USING INDEX`, `EXCLUDE`, or inline `ADD COLUMN` `CHECK`/`UNIQUE`/`PRIMARY KEY` on tables not proven empty |
+| `pg.blocking-constraint` | `HIGH` | `ADD CONSTRAINT ... CHECK` without `NOT VALID`, `UNIQUE`/`PRIMARY KEY` without `USING INDEX`, `EXCLUDE`, or inline `ADD COLUMN` constraints on tables not proven empty; `PRIMARY KEY USING INDEX` additionally requires review of every key column's NOT NULL prerequisite |
 | `pg.add-not-null-without-default` | `HIGH` | `ADD COLUMN ... NOT NULL` without `DEFAULT` on a table not proven empty, or `SET NOT NULL` on a non-empty table without a still-present inheritable `CHECK` validated before the current command |
 | `pg.add-column-table-rewrite` | `HIGH` | `ADD COLUMN` with a volatile `DEFAULT` (`gen_random_uuid()`, `random()`, `clock_timestamp()`, `nextval()`, etc.), `SERIAL`/`IDENTITY`, or `GENERATED ... STORED` that rewrites the table under `ACCESS EXCLUSIVE` lock (non-volatile defaults like `now()` and PG 18 `VIRTUAL` columns remain safe) |
 | `pg.validate-constraint-in-transaction` | `HIGH` | Validation after adding a `CHECK` or foreign key while the `ADD` command's stronger lock can still be held (including across semicolon-separated statements in one `addSql()` call) |
 | `pg.alter-column-type` | `HIGH` | `ALTER COLUMN ... [SET DATA] TYPE` that may rewrite the table under `ACCESS EXCLUSIVE` lock |
-| `pg.blocking-table-maintenance` | `HIGH` | `VACUUM FULL`, `VACUUM` inside a transaction/multi-statement `addSql()`, `CLUSTER`, `REFRESH MATERIALIZED VIEW` without `CONCURRENTLY`, `DETACH PARTITION` without `CONCURRENTLY`/`FINALIZE`, or `ATTACH PARTITION` of an existing table |
+| `pg.blocking-table-maintenance` | `HIGH` | `VACUUM FULL`, transactional `VACUUM`, `CLUSTER`, non-concurrent materialized-view refresh, blocking partition detach, or `ATTACH PARTITION` without proof covering both the new empty parent and child and absence of prior attachments |
 | `pg.destructive-cascade` | `HIGH` | `CASCADE` on `DROP CONSTRAINT`, `DROP INDEX`, `DROP COLUMN`, `DROP TABLE`, `TRUNCATE`, or `DROP SCHEMA/VIEW/TYPE/... CASCADE` that silently drops or truncates dependent objects |
 | `pg.missing-lock-timeout` | `WARNING` | The first DDL statement without an effective positive lock timeout, including after resets, unknown execution, or ineffective `SET LOCAL` |
 

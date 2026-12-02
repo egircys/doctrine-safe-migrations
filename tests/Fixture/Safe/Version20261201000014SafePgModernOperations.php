@@ -23,8 +23,9 @@ final class Version20261201000014SafePgModernOperations extends AbstractMigratio
         $this->addSql('ALTER TABLE users ADD CONSTRAINT uq_users_email UNIQUE USING INDEX idx_users_email');
         $this->addSql('ALTER TABLE users ADD COLUMN created_at TIMESTAMPTZ NOT NULL DEFAULT now()');
         $this->addSql('ALTER TABLE users ADD COLUMN display_total INT GENERATED ALWAYS AS (subtotal + tax) VIRTUAL');
+        $this->addSql('CREATE TABLE fresh_events (id BIGINT NOT NULL) PARTITION BY RANGE (id)');
         $this->addSql('CREATE TABLE events_2027 (id BIGINT NOT NULL)');
-        $this->addSql('ALTER TABLE events ATTACH PARTITION events_2027 FOR VALUES FROM (2027) TO (2028)');
+        $this->addSql('ALTER TABLE fresh_events ATTACH PARTITION events_2027 FOR VALUES FROM (2027) TO (2028)');
         $this->addSql('DELETE FROM expired_tokens WHERE 1 = 1 AND id = 42');
     }
 }

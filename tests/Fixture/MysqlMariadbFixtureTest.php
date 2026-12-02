@@ -137,4 +137,36 @@ final class MysqlMariadbFixtureTest extends TestCase
             'mysql.destructive-partition',
         ], $ruleIds);
     }
+
+    public function testV021NewTableCompatibilityAndExactPredicateRegressions(): void
+    {
+        $fixture = __DIR__.'/Migrations/Mysql/Version20261202000021UnsafeNewTableOptionsAndExactPredicate.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::MySQL, failOnUnanalyzed: true));
+
+        $ruleIds = array_map(static fn (Violation $v): string => $v->ruleId, $report->violations);
+        sort($ruleIds);
+        self::assertSame([
+            'generic.unbounded-dml',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+            'mysql.blocking-alter',
+        ], $ruleIds);
+        self::assertSame(1, $report->exitCode());
+
+        $safe = __DIR__.'/Migrations/Mysql/Version20261202000022SafeNewTableAndBoundedCleanup.php';
+        $safeReport = $this->analyzer->analyzeFiles([$safe], new CheckConfig(dialect: Dialect::MySQL, failLevel: Severity::Warning, failOnUnanalyzed: true));
+        self::assertSame([], $safeReport->violations);
+        self::assertSame(0, $safeReport->exitCode());
+    }
+
+    public function testV021MariaDbNewForeignKeyStillRequiresCompatibleAlgorithm(): void
+    {
+        $fixture = __DIR__.'/Migrations/Mariadb/Version20261202000023NewForeignKeyRequiresCopy.php';
+        $report = $this->analyzer->analyzeFiles([$fixture], new CheckConfig(dialect: Dialect::MariaDB, failOnUnanalyzed: true));
+
+        self::assertSame(['mysql.blocking-alter'], array_map(static fn (Violation $v): string => $v->ruleId, $report->violations));
+        self::assertSame(1, $report->exitCode());
+    }
 }
