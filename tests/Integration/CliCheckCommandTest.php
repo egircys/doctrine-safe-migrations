@@ -553,12 +553,16 @@ final class CliCheckCommandTest extends TestCase
             PHP);
 
         try {
+            $env = getenv();
+            $env['GITHUB_ACTIONS'] = 'false';
+
             // Keep STDIN pipe OPEN (simulating `docker compose exec -T` or CI runners).
             $proc = proc_open(
                 [\PHP_BINARY, $bin],
                 [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
                 $pipes,
                 $tmpDir,
+                $env,
             );
             self::assertIsResource($proc);
             stream_set_blocking($pipes[1], false);
@@ -568,6 +572,7 @@ final class CliCheckCommandTest extends TestCase
             $stderr = '';
             $deadline = microtime(true) + 5.0;
             $running = true;
+            $exitCode = -1;
 
             while (microtime(true) < $deadline) {
                 $stdout .= (string) stream_get_contents($pipes[1]);
@@ -575,6 +580,7 @@ final class CliCheckCommandTest extends TestCase
                 $status = proc_get_status($proc);
                 if (!$status['running']) {
                     $running = false;
+                    $exitCode = $status['exitcode'];
                     break;
                 }
                 usleep(20_000);
@@ -584,11 +590,16 @@ final class CliCheckCommandTest extends TestCase
                 proc_terminate($proc);
             }
             fclose($pipes[0]);
+            stream_set_blocking($pipes[1], true);
+            stream_set_blocking($pipes[2], true);
             $stdout .= (string) stream_get_contents($pipes[1]);
             $stderr .= (string) stream_get_contents($pipes[2]);
             fclose($pipes[1]);
             fclose($pipes[2]);
-            $exitCode = proc_close($proc);
+            $closeCode = proc_close($proc);
+            if (-1 === $exitCode) {
+                $exitCode = $closeCode;
+            }
 
             self::assertFalse($running, 'Zero-argument CLI must not block waiting on an open non-TTY STDIN pipe.');
             self::assertSame(0, $exitCode, 'stderr: '.$stderr.' stdout: '.$stdout);
