@@ -28,7 +28,7 @@ inputs:
     required: false
     default: ''
   format:
-    description: 'Optional output format override: github, text, json, or sarif. Omitted uses CLI auto-detection.'
+    description: 'Optional output format override: github, text, compact, summary, json, or sarif. Omitted uses CLI auto-detection.'
     required: false
     default: ''
   diff-base:
@@ -40,7 +40,7 @@ inputs:
     required: false
     default: '.'
   version:
-    description: 'Optional Composer version override (for example 0.2.1). Omitted runs the analyzer from this Action ref.'
+    description: 'Optional Composer version override (for example 0.2.2). Omitted runs the analyzer from this Action ref.'
     required: false
     default: ''
 

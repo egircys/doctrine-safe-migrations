@@ -74,9 +74,10 @@ final readonly class MigrationAnalyzer implements MigrationAnalyzerInterface
                     sql: $invalid->rawComment,
                     message: $invalid->message,
                     recipe: <<<'RECIPE'
-                        Use the mandatory reason format on the target statement or the line immediately above it:
+                        Use the mandatory reason format on the target statement, the line immediately above it, or at file scope:
                           // safe-migrations:ignore <rule-id> -- Explain why this migration is verified safe
                           // safe-migrations:ignore-next-line <rule-id> -- Explain why this migration is verified safe
+                          // safe-migrations:ignore-file <rule-id> -- Explain why this entire migration file is verified safe
                         RECIPE,
                     fingerprint: Violation::computeFingerprint(DiagnosticRules::INVALID_SUPPRESSION, $invalid->rawComment.'|'.$invalid->line),
                     isInvalidSuppression: true,

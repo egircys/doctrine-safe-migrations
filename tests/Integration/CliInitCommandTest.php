@@ -122,6 +122,63 @@ final class CliInitCommandTest extends TestCase
         }
     }
 
+    public function testInitSupportsFailOnUnanalyzedAndBaselineScopingWithAlignedCounts(): void
+    {
+        $tmpDir = $this->createTempDir();
+        mkdir($tmpDir.'/migrations', 0o775, true);
+
+        file_put_contents($tmpDir.'/migrations/Version20250101Legacy.php', <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class Version20250101Legacy extends AbstractMigration {
+                public function up($schema): void {
+                    $this->addSql("SET lock_timeout = '2s'");
+                    $this->addSql('DROP TABLE legacy_dup');
+                    $this->addSql('DROP TABLE legacy_dup');
+                }
+            }
+            PHP);
+        file_put_contents($tmpDir.'/migrations/Version20261205New.php', <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class Version20261205New extends AbstractMigration {
+                public function up($schema): void {
+                    $this->addSql("SET lock_timeout = '2s'");
+                    $this->addSql('DROP TABLE new_unbaselined');
+                }
+            }
+            PHP);
+
+        try {
+            $app = ApplicationFactory::createApplication($tmpDir, $this->fakeEnv('false'));
+            $initTester = new CommandTester($app->find('init'));
+            $exit = $initTester->execute([
+                '--dialect' => 'postgresql',
+                '--path' => ['migrations'],
+                '--baseline-until' => 'Version20250101Legacy',
+                '--fail-on-unanalyzed' => true,
+            ], ['interactive' => false]);
+
+            self::assertSame(InitCommand::EXIT_OK, $exit, $initTester->getDisplay());
+            $out = $initTester->getDisplay();
+            self::assertStringContainsString('2 baselined findings in 1 unique entries across 1 migrations', $out);
+            self::assertStringContainsString('failOnUnanalyzed=true', $out);
+
+            $config = (new ConfigLoader())->load($tmpDir.'/doctrine-safe-migrations.php');
+            self::assertTrue($config->failOnUnanalyzed());
+            self::assertTrue($config->hasExplicitBaseline());
+
+            $checkTester = new CommandTester($app->find('check'));
+            self::assertSame(CheckCommand::EXIT_VIOLATIONS, $checkTester->execute(['--compact' => true]));
+            $checkOut = $checkTester->getDisplay();
+            self::assertStringContainsString('baselined=2', $checkOut);
+            self::assertStringContainsString('Version20261205New.php', $checkOut);
+            self::assertStringNotContainsString('Version20250101Legacy.php', $checkOut);
+        } finally {
+            $this->removeDir($tmpDir);
+        }
+    }
+
     private function fakeEnv(string $githubActions): EnvironmentInterface
     {
         return new class($githubActions) implements EnvironmentInterface {

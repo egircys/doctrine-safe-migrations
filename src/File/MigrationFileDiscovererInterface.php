@@ -20,4 +20,18 @@ interface MigrationFileDiscovererInterface
         ?string $diffBase = null,
         ?string $stdinContent = null,
     ): array;
+
+    /**
+     * Scopes a discovered list of migration files for baseline generation.
+     *
+     * @param list<string> $files
+     *
+     * @return list<string>
+     */
+    public function filterForBaseline(
+        array $files,
+        string $workingDirectory,
+        ?string $baselineBase = null,
+        ?string $baselineUntil = null,
+    ): array;
 }

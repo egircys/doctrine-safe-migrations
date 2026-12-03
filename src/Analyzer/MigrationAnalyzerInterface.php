@@ -15,7 +15,7 @@ use Egircys\DoctrineSafeMigrations\Result\AnalysisReport;
  */
 interface MigrationAnalyzerInterface
 {
-    public const VERSION = '0.2.1';
+    public const VERSION = '0.2.2';
 
     /**
      * @param list<string> $filePaths

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.2
+
+CLI ergonomics, non-TTY runner reliability, scoped baseline generation, and read-only catalog probe improvements.
+
+### CLI and workflow improvements
+
+- Only read STDIN when `-` is explicitly passed as a path argument so zero-argument invocations never hang under non-TTY runners such as `docker compose exec -T`, CI jobs, or `make` targets.
+- Add `--compact` (`--format=compact`) for single-line findings without multi-line SQL/recipes and `--summary` (`--format=summary`) for rule- and file-grouped triage summaries.
+- Add `--baseline-base=<git-ref>` and `--baseline-until=<version>` to both `init` and `check --generate-baseline` so teams adopting the linter on an active branch can baseline only pre-existing migrations while keeping new, modified, or untracked PR migrations actively checked.
+- Align baseline generation summaries in `init` and `check --generate-baseline` with the `baselined=` count reported by `check` by displaying total baselined findings (and unique entry count when duplicates are grouped).
+- Add `--fail-on-unanalyzed` to `init` to emit `->withFailOnUnanalyzed(true)` in generated `doctrine-safe-migrations.php` files.
+
+### Analysis and suppressions
+
+- Recognize provably read-only static literal and system-catalog `SELECT` probes (such as `pg_attribute`, `pg_class`, `pg_catalog.*`, `information_schema.*`, `performance_schema.*`, and `sqlite_master` lookups using only literals, identifiers, casts, placeholders, and pure built-in functions) passed to DBAL `fetch*()` / `iterate*()` methods, while continuing to flag queries against application tables/views, writable CTEs, locking clauses (`FOR UPDATE`/`FOR SHARE`/`LOCK IN SHARE MODE`), `SELECT INTO`, stacked statements, and unknown or schema-qualified function calls.
+- Support file-wide audited suppressions via `// safe-migrations:ignore-file <rule-id> -- <reason>` with the same mandatory reason and known-rule-ID enforcement as line-scoped suppressions.
+
+### Release and compatibility
+
+- Report version 0.2.2 in the CLI, JSON, and SARIF.
+- Baseline format remains 2 and all public `@api` types and existing rule IDs/severities are unchanged.
+
 ## 0.2.1
 
 Correctness fixes for the execution coverage and unsafe exemptions identified in the 0.2.0 review.

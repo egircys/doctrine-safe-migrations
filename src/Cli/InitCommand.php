@@ -66,6 +66,24 @@ final class InitCommand extends Command
                 'Scan existing migrations and generate .doctrine-safe-migrations-baseline.json.',
             )
             ->addOption(
+                'baseline-base',
+                null,
+                InputOption::VALUE_REQUIRED,
+                'Only baseline migrations unchanged at this git ref (e.g. origin/main); implies --with-baseline.',
+            )
+            ->addOption(
+                'baseline-until',
+                null,
+                InputOption::VALUE_REQUIRED,
+                'Only baseline migrations whose filename/version is <= this cutoff; implies --with-baseline.',
+            )
+            ->addOption(
+                'fail-on-unanalyzed',
+                null,
+                InputOption::VALUE_NONE,
+                'Enable ->withFailOnUnanalyzed(true) in the generated doctrine-safe-migrations.php.',
+            )
+            ->addOption(
                 'force',
                 'f',
                 InputOption::VALUE_NONE,
@@ -103,7 +121,15 @@ final class InitCommand extends Command
                 return self::EXIT_ERROR;
             }
 
-            $withBaseline = (bool) $input->getOption('with-baseline');
+            $baselineBaseRaw = $input->getOption('baseline-base');
+            $baselineBase = \is_string($baselineBaseRaw) && '' !== trim($baselineBaseRaw) ? trim($baselineBaseRaw) : null;
+
+            $baselineUntilRaw = $input->getOption('baseline-until');
+            $baselineUntil = \is_string($baselineUntilRaw) && '' !== trim($baselineUntilRaw) ? trim($baselineUntilRaw) : null;
+
+            $failOnUnanalyzed = (bool) $input->getOption('fail-on-unanalyzed');
+
+            $withBaseline = (bool) $input->getOption('with-baseline') || null !== $baselineBase || null !== $baselineUntil;
             if (!$withBaseline && $input->isInteractive()) {
                 $withBaseline = $io->confirm(
                     'Generate baseline (.doctrine-safe-migrations-baseline.json) for existing migrations?',
@@ -124,6 +150,7 @@ final class InitCommand extends Command
                 $files = [] !== $existingPaths
                     ? $this->discoverer->discover($existingPaths, $cwd)
                     : [];
+                $files = $this->discoverer->filterForBaseline($files, $cwd, $baselineBase, $baselineUntil);
 
                 $checkConfig = new CheckConfig(dialect: $dialect, workingDirectory: $cwd);
                 $report = $this->analyzer->analyzeFiles($files, $checkConfig);
@@ -136,16 +163,26 @@ final class InitCommand extends Command
                 $baseline = Baseline::fromFindings($report->violations);
                 $this->baselineRepository->save($baselineFile, $baseline, $dialect);
                 $createdFiles[] = BaselineRepositoryInterface::DEFAULT_FILENAME;
-                $baselineSummary = \sprintf(' (%d baseline entries)', \count($baseline->entries));
+
+                $totalFindings = $baseline->totalFindings();
+                $uniqueEntries = \count($baseline->entries);
+                $baselineSummary = $totalFindings === $uniqueEntries
+                    ? \sprintf(' (%d baselined findings across %d migrations)', $totalFindings, $report->analyzedMigrations)
+                    : \sprintf(' (%d baselined findings in %d unique entries across %d migrations)', $totalFindings, $uniqueEntries, $report->analyzedMigrations);
             }
 
-            $rendered = $this->renderConfigPhp($paths, $dialect, $withBaseline);
+            $rendered = $this->renderConfigPhp($paths, $dialect, $withBaseline, $failOnUnanalyzed);
             if (false === @file_put_contents($configPath, $rendered)) {
                 throw new InvalidConfigurationException(\sprintf('Unable to write configuration file "%s".', $configPath));
             }
 
             $output->writeln(\sprintf('Created: %s%s', implode(', ', $createdFiles), $baselineSummary));
-            $output->writeln(\sprintf('Config: dialect=%s, paths=[%s]', $dialect->value, implode(', ', $paths)));
+            $output->writeln(\sprintf(
+                'Config: dialect=%s, paths=[%s]%s',
+                $dialect->value,
+                implode(', ', $paths),
+                $failOnUnanalyzed ? ', failOnUnanalyzed=true' : '',
+            ));
             $output->writeln('Next: run "vendor/bin/doctrine-safe-migrations"');
 
             return self::EXIT_OK;
@@ -214,7 +251,7 @@ final class InitCommand extends Command
     /**
      * @param non-empty-list<string> $paths
      */
-    private function renderConfigPhp(array $paths, Dialect $dialect, bool $withBaseline): string
+    private function renderConfigPhp(array $paths, Dialect $dialect, bool $withBaseline, bool $failOnUnanalyzed): string
     {
         $exportedPaths = array_map(
             static fn (string $path): string => "'".addslashes($path)."'",
@@ -241,6 +278,10 @@ final class InitCommand extends Command
             \sprintf('    ->withDialect(%s)', $dialectCase),
             '    ->withFailLevel(Severity::High)',
         ];
+
+        if ($failOnUnanalyzed) {
+            $lines[] = '    ->withFailOnUnanalyzed(true)';
+        }
 
         if ($withBaseline) {
             $lines[] = \sprintf("    ->withBaseline('%s')", BaselineRepositoryInterface::DEFAULT_FILENAME);

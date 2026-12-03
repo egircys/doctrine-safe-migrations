@@ -79,4 +79,37 @@ final class SuppressionParserTest extends TestCase
         self::assertSame(6, $result['invalid'][0]->line);
         self::assertSame(8, $result['invalid'][1]->line);
     }
+
+    public function testParsesFileWideSuppressionsAndEnforcesMandatoryReasonAndKnownRules(): void
+    {
+        $source = <<<'PHP'
+            <?php
+            // safe-migrations:ignore-file pg.alter-column-type, pg.create-index-not-concurrent -- Audited reference-table maintenance window
+            // safe-migrations:ignore-file generic.drop-table
+            // safe-migrations:ignore-file pg.nonexistent-rule -- Typo
+            final class TestFileWide
+            {
+                public function up(): void
+                {
+                    $this->addSql('ALTER TABLE ref_a ALTER code TYPE VARCHAR(10)');
+                    $this->addSql('CREATE INDEX idx_ref_a ON ref_a (code)');
+                    $this->addSql('DROP TABLE still_flagged');
+                }
+            }
+            PHP;
+
+        $parser = ApplicationFactory::createSuppressionParser();
+        $result = $parser->parse($source, ApplicationFactory::createRuleRegistry()->suppressibleRuleIds());
+
+        self::assertCount(1, $result['suppressions']);
+        self::assertTrue($result['suppressions'][0]->fileWide);
+        self::assertSame(['pg.alter-column-type', 'pg.create-index-not-concurrent'], $result['suppressions'][0]->ruleIds);
+        self::assertSame('Audited reference-table maintenance window', $result['suppressions'][0]->reason);
+        self::assertTrue($result['suppressions'][0]->matches('pg.alter-column-type', [999]));
+        self::assertFalse($result['suppressions'][0]->matches('generic.drop-table', [2]));
+
+        self::assertCount(2, $result['invalid']);
+        self::assertSame(3, $result['invalid'][0]->line);
+        self::assertSame(4, $result['invalid'][1]->line);
+    }
 }

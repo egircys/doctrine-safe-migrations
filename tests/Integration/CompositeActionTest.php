@@ -99,7 +99,7 @@ final class CompositeActionTest extends TestCase
         self::assertSame(1, $result['exit'], $result['stderr']);
         $report = json_decode($result['stdout'], true, 512, \JSON_THROW_ON_ERROR);
         self::assertIsArray($report);
-        self::assertSame('0.2.1', $report['version']);
+        self::assertSame('0.2.2', $report['version']);
         self::assertIsArray($report['summary']);
         self::assertSame(1, $report['summary']['warning']);
         self::assertSame(1, $report['summary']['exitCode']);
@@ -124,7 +124,7 @@ final class CompositeActionTest extends TestCase
 
     public function testExplicitVersionsAreHonoredOnEveryInvocation(): void
     {
-        foreach (['0.2.0', '0.2.1'] as $version) {
+        foreach (['0.2.1', '0.2.2'] as $version) {
             $result = $this->runAction([
                 'INPUT_VERSION' => $version,
                 'SAFE_MIGRATIONS_TEST_MODE' => 'metadata',
@@ -135,8 +135,8 @@ final class CompositeActionTest extends TestCase
 
         $installations = $this->installations();
         self::assertCount(2, $installations);
-        self::assertSame('0.2.0', $installations[0]['requirement']);
-        self::assertSame('0.2.1', $installations[1]['requirement']);
+        self::assertSame('0.2.1', $installations[0]['requirement']);
+        self::assertSame('0.2.2', $installations[1]['requirement']);
         self::assertNull($installations[0]['source']);
         self::assertNull($installations[1]['source']);
         self::assertNotSame($installations[0]['directory'], $installations[1]['directory']);

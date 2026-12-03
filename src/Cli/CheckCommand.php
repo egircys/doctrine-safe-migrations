@@ -94,7 +94,19 @@ final class CheckCommand extends Command
                 'format',
                 'f',
                 InputOption::VALUE_REQUIRED,
-                'Output format: text, json, github, or sarif.',
+                'Output format: text, compact, summary, json, github, or sarif.',
+            )
+            ->addOption(
+                'compact',
+                null,
+                InputOption::VALUE_NONE,
+                'Shorthand for --format=compact (one line per finding without SQL or recipes).',
+            )
+            ->addOption(
+                'summary',
+                null,
+                InputOption::VALUE_NONE,
+                'Shorthand for --format=summary (counts grouped by rule and file).',
             )
             ->addOption(
                 'baseline',
@@ -113,6 +125,18 @@ final class CheckCommand extends Command
                 null,
                 InputOption::VALUE_NONE,
                 'Generate a baseline JSON file recording all current unsuppressed findings.',
+            )
+            ->addOption(
+                'baseline-base',
+                null,
+                InputOption::VALUE_REQUIRED,
+                'With --generate-baseline: only baseline migrations unchanged at this git ref (e.g. origin/main).',
+            )
+            ->addOption(
+                'baseline-until',
+                null,
+                InputOption::VALUE_REQUIRED,
+                'With --generate-baseline: only baseline migrations whose filename/version is <= this cutoff.',
             )
             ->addOption(
                 'fail-level',
@@ -143,10 +167,7 @@ final class CheckCommand extends Command
         try {
             $loadedConfig = $this->loadPhpConfig($input, $cwd);
 
-            $formatOption = $input->getOption('format');
-            $formatName = \is_string($formatOption) && '' !== trim($formatOption)
-                ? trim($formatOption)
-                : $this->projectDetector->detectDefaultFormat();
+            $formatName = $this->resolveFormatName($input);
             $formatter = $this->resolveFormatter($formatName);
 
             $failLevelOption = $input->getOption('fail-level');
@@ -162,6 +183,16 @@ final class CheckCommand extends Command
             $generateBaseline = (bool) $input->getOption('generate-baseline');
             $noBaseline = (bool) $input->getOption('no-baseline');
 
+            $baselineBaseRaw = $input->getOption('baseline-base');
+            $baselineBase = \is_string($baselineBaseRaw) && '' !== trim($baselineBaseRaw) ? trim($baselineBaseRaw) : null;
+
+            $baselineUntilRaw = $input->getOption('baseline-until');
+            $baselineUntil = \is_string($baselineUntilRaw) && '' !== trim($baselineUntilRaw) ? trim($baselineUntilRaw) : null;
+
+            if (!$generateBaseline && (null !== $baselineBase || null !== $baselineUntil)) {
+                throw new InvalidInputException('Options --baseline-base and --baseline-until require --generate-baseline.');
+            }
+
             $diffBaseRaw = $input->getOption('diff-base');
             $diffBase = \is_string($diffBaseRaw) && '' !== trim($diffBaseRaw) ? trim($diffBaseRaw) : null;
 
@@ -171,7 +202,7 @@ final class CheckCommand extends Command
                 : null;
 
             $cliPaths = $this->extractCliPaths($input);
-            $stdinContent = $this->readStdinIfApplicable($input, $cliPaths, $diffBase);
+            $stdinContent = $this->readStdinIfApplicable($input, $cliPaths);
 
             $effectivePaths = $cliPaths;
             if ([] === $effectivePaths && (null === $stdinContent || '' === trim($stdinContent))) {
@@ -211,7 +242,8 @@ final class CheckCommand extends Command
                     $cwd,
                 );
 
-                $report = $this->analyzer->analyzeFiles($files, $checkConfig);
+                $baselineFiles = $this->discoverer->filterForBaseline($files, $cwd, $baselineBase, $baselineUntil);
+                $report = $this->analyzer->analyzeFiles($baselineFiles, $checkConfig);
                 if ($report->hasParseErrors()) {
                     $output->write($formatter->format($report));
 
@@ -221,10 +253,16 @@ final class CheckCommand extends Command
                 $baseline = Baseline::fromFindings($report->violations);
                 $this->baselineRepository->save($targetPath, $baseline, $dialect);
 
+                $totalFindings = $baseline->totalFindings();
+                $uniqueEntries = \count($baseline->entries);
+                $countSummary = $totalFindings === $uniqueEntries
+                    ? \sprintf('%d baselined findings', $totalFindings)
+                    : \sprintf('%d baselined findings in %d unique entries', $totalFindings, $uniqueEntries);
+
                 $output->writeln(\sprintf(
-                    'Baseline written to %s (%d entries across %d migrations).',
+                    'Baseline written to %s (%s across %d migrations).',
                     $targetPath,
-                    \count($baseline->entries),
+                    $countSummary,
                     $report->analyzedMigrations,
                 ));
 
@@ -306,6 +344,38 @@ final class CheckCommand extends Command
         return $paths;
     }
 
+    private function resolveFormatName(InputInterface $input): string
+    {
+        $compact = (bool) $input->getOption('compact');
+        $summary = (bool) $input->getOption('summary');
+        if ($compact && $summary) {
+            throw new InvalidInputException('Options --compact and --summary cannot be used together.');
+        }
+
+        $formatOption = $input->getOption('format');
+        $explicitFormat = \is_string($formatOption) && '' !== trim($formatOption)
+            ? strtolower(trim($formatOption))
+            : null;
+
+        if ($compact) {
+            if (null !== $explicitFormat && 'text' !== $explicitFormat && 'compact' !== $explicitFormat) {
+                throw new InvalidInputException(\sprintf('Option --compact cannot be combined with --format="%s".', $explicitFormat));
+            }
+
+            return 'compact';
+        }
+
+        if ($summary) {
+            if (null !== $explicitFormat && 'text' !== $explicitFormat && 'summary' !== $explicitFormat) {
+                throw new InvalidInputException(\sprintf('Option --summary cannot be combined with --format="%s".', $explicitFormat));
+            }
+
+            return 'summary';
+        }
+
+        return $explicitFormat ?? $this->projectDetector->detectDefaultFormat();
+    }
+
     private function resolveFormatter(string $format): ReportFormatterInterface
     {
         foreach ($this->formatters as $formatter) {
@@ -314,7 +384,7 @@ final class CheckCommand extends Command
             }
         }
 
-        throw new InvalidInputException(\sprintf('Unsupported format "%s". Allowed values: text, json, github, sarif.', $format));
+        throw new InvalidInputException(\sprintf('Unsupported format "%s". Allowed values: text, compact, summary, json, github, sarif.', $format));
     }
 
     private function loadBaselineIfConfigured(
@@ -358,11 +428,17 @@ final class CheckCommand extends Command
     }
 
     /**
+     * Only reads STDIN when the caller explicitly passes "-" as a path argument so
+     * non-interactive runners with an open non-TTY STDIN (e.g. "docker compose exec -T")
+     * never hang on zero-argument invocations.
+     *
      * @param list<string> $paths
      */
-    private function readStdinIfApplicable(InputInterface $input, array $paths, ?string $diffBase): ?string
+    private function readStdinIfApplicable(InputInterface $input, array $paths): ?string
     {
-        $explicitStdin = \in_array('-', $paths, true);
+        if (!\in_array('-', $paths, true)) {
+            return null;
+        }
 
         if ($input instanceof StreamableInputInterface) {
             $stream = $input->getStream();
@@ -373,15 +449,7 @@ final class CheckCommand extends Command
             }
         }
 
-        if (!$explicitStdin && ([] !== $paths || null !== $diffBase)) {
-            return null;
-        }
-
         if (!\defined('STDIN') || !\is_resource(\STDIN)) {
-            return null;
-        }
-
-        if (!$explicitStdin && \function_exists('stream_isatty') && @stream_isatty(\STDIN)) {
             return null;
         }
 

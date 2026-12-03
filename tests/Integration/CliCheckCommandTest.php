@@ -32,7 +32,7 @@ final class CliCheckCommandTest extends TestCase
         $decoded = json_decode($jsonTester->getDisplay(), true, 512, \JSON_THROW_ON_ERROR);
         self::assertIsArray($decoded);
         self::assertArrayHasKey('version', $decoded);
-        self::assertSame('0.2.1', $decoded['version']);
+        self::assertSame('0.2.2', $decoded['version']);
         self::assertSame('postgresql', $decoded['dialect']);
         self::assertIsArray($decoded['summary']);
         self::assertSame(1, $decoded['summary']['scannedFiles']);
@@ -71,7 +71,7 @@ final class CliCheckCommandTest extends TestCase
         self::assertIsArray($run['tool']);
         self::assertIsArray($run['tool']['driver']);
         self::assertSame('doctrine-safe-migrations', $run['tool']['driver']['name']);
-        self::assertSame('0.2.1', $run['tool']['driver']['version']);
+        self::assertSame('0.2.2', $run['tool']['driver']['version']);
         self::assertIsArray($run['tool']['driver']['rules']);
         self::assertCount(25, $run['tool']['driver']['rules']);
 
@@ -410,6 +410,42 @@ final class CliCheckCommandTest extends TestCase
         self::assertSame(1, $decoded['summary']['totalFindings']);
     }
 
+    public function testEmptyPipedStdinReturnsZeroFilesInsteadOfScanningDefaultMigrations(): void
+    {
+        $tmpDir = $this->createTempDir();
+        mkdir($tmpDir.'/migrations', 0o775, true);
+        file_put_contents($tmpDir.'/.env', 'DATABASE_URL="postgresql://u:p@localhost/db"'."\n");
+        file_put_contents($tmpDir.'/migrations/Version20250101000001Unsafe.php', <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class Version20250101000001Unsafe extends AbstractMigration {
+                public function up($schema): void {
+                    $this->addSql('DROP TABLE legacy_users');
+                }
+            }
+            PHP);
+
+        try {
+            $tester = $this->createTester($tmpDir);
+            $tester->setInputs(['']);
+
+            $exit = $tester->execute([
+                'paths' => ['-'],
+                '--format' => 'json',
+                '--no-baseline' => true,
+            ]);
+
+            self::assertSame(CheckCommand::EXIT_OK, $exit);
+            $decoded = json_decode($tester->getDisplay(), true, 512, \JSON_THROW_ON_ERROR);
+            self::assertIsArray($decoded);
+            self::assertIsArray($decoded['summary']);
+            self::assertSame(0, $decoded['summary']['scannedFiles']);
+            self::assertSame(0, $decoded['summary']['totalFindings']);
+        } finally {
+            $this->removeDir($tmpDir);
+        }
+    }
+
     public function testDiffBaseOnlyLintsMigrationsChangedSinceGitBase(): void
     {
         $tmpDir = $this->createTempDir();
@@ -499,6 +535,236 @@ final class CliCheckCommandTest extends TestCase
 
         self::assertSame(0, $exitCode, 'stderr: '.$stderr);
         self::assertSame('', $stdout);
+    }
+
+    public function testZeroArgBinaryDoesNotHangWithOpenNonTtyStdin(): void
+    {
+        $root = \dirname(__DIR__, 2);
+        $bin = $root.'/bin/doctrine-safe-migrations';
+        $tmpDir = $this->createTempDir();
+        mkdir($tmpDir.'/migrations', 0o775, true);
+        file_put_contents($tmpDir.'/.env', 'DATABASE_URL="postgresql://u:p@localhost/db"'."\n");
+        file_put_contents($tmpDir.'/migrations/VersionClean.php', <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class VersionClean extends AbstractMigration {
+                public function up($schema): void {}
+            }
+            PHP);
+
+        try {
+            // Keep STDIN pipe OPEN (simulating `docker compose exec -T` or CI runners).
+            $proc = proc_open(
+                [\PHP_BINARY, $bin],
+                [0 => ['pipe', 'r'], 1 => ['pipe', 'w'], 2 => ['pipe', 'w']],
+                $pipes,
+                $tmpDir,
+            );
+            self::assertIsResource($proc);
+            stream_set_blocking($pipes[1], false);
+            stream_set_blocking($pipes[2], false);
+
+            $stdout = '';
+            $stderr = '';
+            $deadline = microtime(true) + 5.0;
+            $running = true;
+
+            while (microtime(true) < $deadline) {
+                $stdout .= (string) stream_get_contents($pipes[1]);
+                $stderr .= (string) stream_get_contents($pipes[2]);
+                $status = proc_get_status($proc);
+                if (!$status['running']) {
+                    $running = false;
+                    break;
+                }
+                usleep(20_000);
+            }
+
+            if ($running) {
+                proc_terminate($proc);
+            }
+            fclose($pipes[0]);
+            $stdout .= (string) stream_get_contents($pipes[1]);
+            $stderr .= (string) stream_get_contents($pipes[2]);
+            fclose($pipes[1]);
+            fclose($pipes[2]);
+            $exitCode = proc_close($proc);
+
+            self::assertFalse($running, 'Zero-argument CLI must not block waiting on an open non-TTY STDIN pipe.');
+            self::assertSame(0, $exitCode, 'stderr: '.$stderr.' stdout: '.$stdout);
+            self::assertStringContainsString('OK | dialect=postgresql', $stdout);
+        } finally {
+            $this->removeDir($tmpDir);
+        }
+    }
+
+    public function testCompactAndSummaryOptionsAndValidation(): void
+    {
+        $root = \dirname(__DIR__, 2);
+        $fixture = 'tests/Fixture/Migrations/Postgres/Version20260102000001UnsafeDoctrineDiff.php';
+
+        $compact = $this->createTester($root);
+        self::assertSame(
+            CheckCommand::EXIT_VIOLATIONS,
+            $compact->execute(['paths' => [$fixture], '--dialect' => 'postgresql', '--compact' => true, '--no-baseline' => true, '--no-config' => true]),
+        );
+        self::assertStringContainsString('(pg.create-index-not-concurrent)', $compact->getDisplay());
+        self::assertStringNotContainsString('Safe recipe:', $compact->getDisplay());
+
+        $summary = $this->createTester($root);
+        self::assertSame(
+            CheckCommand::EXIT_VIOLATIONS,
+            $summary->execute(['paths' => [$fixture], '--dialect' => 'postgresql', '--summary' => true, '--no-baseline' => true, '--no-config' => true]),
+        );
+        self::assertStringContainsString('Findings by rule:', $summary->getDisplay());
+        self::assertStringContainsString('Findings by file:', $summary->getDisplay());
+        self::assertStringNotContainsString('Safe recipe:', $summary->getDisplay());
+
+        $both = $this->createTester($root);
+        self::assertSame(
+            CheckCommand::EXIT_ERROR,
+            $both->execute(['paths' => [$fixture], '--dialect' => 'postgresql', '--compact' => true, '--summary' => true, '--no-config' => true]),
+        );
+        self::assertStringContainsString('cannot be used together', $both->getDisplay());
+
+        $conflict = $this->createTester($root);
+        self::assertSame(
+            CheckCommand::EXIT_ERROR,
+            $conflict->execute(['paths' => [$fixture], '--dialect' => 'postgresql', '--format' => 'json', '--compact' => true, '--no-config' => true]),
+        );
+        self::assertStringContainsString('cannot be combined', $conflict->getDisplay());
+    }
+
+    public function testScopedBaselineGenerationAndAlignedDuplicateCounts(): void
+    {
+        $tmpDir = $this->createTempDir();
+        mkdir($tmpDir.'/migrations', 0o775, true);
+        file_put_contents($tmpDir.'/.env', 'DATABASE_URL="postgresql://u:p@localhost/db"'."\n");
+
+        try {
+            $this->runGit(['init', '-b', 'main'], $tmpDir);
+            $this->runGit(['config', 'user.email', 'ci@example.com'], $tmpDir);
+            $this->runGit(['config', 'user.name', 'CI'], $tmpDir);
+
+            file_put_contents($tmpDir.'/migrations/Version20250101Legacy.php', <<<'PHP'
+                <?php
+                use Doctrine\Migrations\AbstractMigration;
+                final class Version20250101Legacy extends AbstractMigration {
+                    public function up($schema): void {
+                        $this->addSql("SET lock_timeout = '2s'");
+                        $this->addSql('DROP TABLE legacy_dup');
+                        $this->addSql('DROP TABLE legacy_dup');
+                    }
+                }
+                PHP);
+            $this->runGit(['add', '.'], $tmpDir);
+            $this->runGit(['commit', '-m', 'Legacy migration'], $tmpDir);
+
+            $this->runGit(['checkout', '-b', 'feat/new-migration'], $tmpDir);
+            file_put_contents($tmpDir.'/migrations/Version20261205NewCommitted.php', <<<'PHP'
+                <?php
+                use Doctrine\Migrations\AbstractMigration;
+                final class Version20261205NewCommitted extends AbstractMigration {
+                    public function up($schema): void {
+                        $this->addSql("SET lock_timeout = '2s'");
+                        $this->addSql('DROP TABLE pr_committed_hazard');
+                    }
+                }
+                PHP);
+            $this->runGit(['add', '.'], $tmpDir);
+            $this->runGit(['commit', '-m', 'Add PR migration'], $tmpDir);
+
+            // Untracked migration must also stay unbaselined when using --baseline-base=main.
+            file_put_contents($tmpDir.'/migrations/Version20261206NewUntracked.php', <<<'PHP'
+                <?php
+                use Doctrine\Migrations\AbstractMigration;
+                final class Version20261206NewUntracked extends AbstractMigration {
+                    public function up($schema): void {
+                        $this->addSql("SET lock_timeout = '2s'");
+                        $this->addSql('TRUNCATE TABLE pr_untracked_hazard');
+                    }
+                }
+                PHP);
+
+            // Passing --baseline-base without --generate-baseline must fail clearly.
+            $misuse = $this->createTester($tmpDir);
+            self::assertSame(
+                CheckCommand::EXIT_ERROR,
+                $misuse->execute(['paths' => ['migrations'], '--baseline-base' => 'main']),
+            );
+            self::assertStringContainsString('--generate-baseline', $misuse->getDisplay());
+
+            // Generate baseline scoped to main: only Version20250101Legacy (2 findings in 1 unique entry).
+            $gen = $this->createTester($tmpDir);
+            self::assertSame(
+                CheckCommand::EXIT_OK,
+                $gen->execute(['paths' => ['migrations'], '--generate-baseline' => true, '--baseline-base' => 'main']),
+            );
+            self::assertStringContainsString('2 baselined findings in 1 unique entries across 1 migrations', $gen->getDisplay());
+
+            // Running check now baselines the 2 legacy findings and reports the 2 PR findings.
+            $after = $this->createTester($tmpDir);
+            self::assertSame(CheckCommand::EXIT_VIOLATIONS, $after->execute(['paths' => ['migrations'], '--compact' => true]));
+            $out = $after->getDisplay();
+            self::assertStringContainsString('baselined=2', $out);
+            self::assertStringContainsString('Version20261205NewCommitted.php', $out);
+            self::assertStringContainsString('Version20261206NewUntracked.php', $out);
+            self::assertStringNotContainsString('Version20250101Legacy.php', $out);
+
+            // Generate baseline using --baseline-until=Version20261205NewCommitted (excludes Version20261206NewUntracked).
+            $until = $this->createTester($tmpDir);
+            self::assertSame(
+                CheckCommand::EXIT_OK,
+                $until->execute(['paths' => ['migrations'], '--generate-baseline' => true, '--baseline-until' => 'Version20261205NewCommitted']),
+            );
+            self::assertStringContainsString('3 baselined findings in 2 unique entries across 2 migrations', $until->getDisplay());
+
+            $afterUntil = $this->createTester($tmpDir);
+            self::assertSame(CheckCommand::EXIT_VIOLATIONS, $afterUntil->execute(['paths' => ['migrations'], '--compact' => true]));
+            self::assertStringContainsString('baselined=3', $afterUntil->getDisplay());
+            self::assertStringContainsString('Version20261206NewUntracked.php', $afterUntil->getDisplay());
+            self::assertStringNotContainsString('Version20261205NewCommitted.php', $afterUntil->getDisplay());
+        } finally {
+            $this->removeDir($tmpDir);
+        }
+    }
+
+    public function testFileWideSuppressionAndReadOnlyCatalogSelectEndToEnd(): void
+    {
+        $tmpDir = $this->createTempDir();
+        mkdir($tmpDir.'/migrations', 0o775, true);
+        file_put_contents($tmpDir.'/migrations/VersionRefTable.php', <<<'PHP'
+            <?php
+            declare(strict_types=1);
+            // safe-migrations:ignore-file pg.alter-column-type, pg.create-index-not-concurrent -- Audited read-only reference tables rebuilt in maintenance window
+            use Doctrine\Migrations\AbstractMigration;
+            final class VersionRefTable extends AbstractMigration {
+                public function up($schema): void {
+                    $this->addSql("SET LOCAL lock_timeout = '5s'");
+                    $this->addSql('ALTER TABLE location_postcodes ALTER postal_code TYPE VARCHAR(10)');
+                    $this->addSql('CREATE INDEX idx_loc_postal ON location_postcodes (postal_code)');
+                    $this->addSql('ALTER TABLE location_streets ALTER postal_code TYPE VARCHAR(10)');
+                    $this->addSql('CREATE INDEX idx_loc_streets ON location_streets (postal_code)');
+                    $this->connection->fetchFirstColumn("SELECT attname FROM pg_attribute WHERE attrelid = 'directory_public_search'::regclass AND attnum > 0 AND NOT attisdropped ORDER BY attnum");
+                }
+            }
+            PHP);
+
+        try {
+            $tester = $this->createTester($tmpDir);
+            $exit = $tester->execute([
+                'paths' => ['migrations'],
+                '--dialect' => 'postgresql',
+                '--fail-level' => 'warning',
+                '--fail-on-unanalyzed' => true,
+                '--no-config' => true,
+                '--no-baseline' => true,
+            ]);
+            self::assertSame(CheckCommand::EXIT_OK, $exit, $tester->getDisplay());
+            self::assertStringContainsString('suppressed=4', $tester->getDisplay());
+        } finally {
+            $this->removeDir($tmpDir);
+        }
     }
 
     private function createTester(string $workingDirectory, string $githubActionsEnv = 'false'): CommandTester

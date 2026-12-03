@@ -13,31 +13,70 @@ final readonly class GitDiffResolver implements GitDiffResolverInterface
 {
     public function resolveChangedFiles(string $diffBase, string $workingDirectory): array
     {
+        [$repoRoot, $baseRef] = $this->resolveRepoAndBaseRef($diffBase, $workingDirectory, '--diff-base');
+
+        $diffResult = $this->runGit(['diff', '--name-only', '--diff-filter=ACMR', $baseRef], $repoRoot);
+        if (0 !== $diffResult['exitCode']) {
+            throw new DiscoveryException(\sprintf('git diff failed for --diff-base="%s": %s', $diffBase, trim($diffResult['stderr'])));
+        }
+
+        return $this->resolveExistingRelativePaths($diffResult['stdout'], $repoRoot);
+    }
+
+    public function resolveUnchangedFilesAtRef(string $diffBase, string $workingDirectory): array
+    {
+        [$repoRoot, $baseRef] = $this->resolveRepoAndBaseRef($diffBase, $workingDirectory, '--baseline-base');
+
+        $treeResult = $this->runGit(['ls-tree', '-r', '--name-only', $baseRef], $repoRoot);
+        if (0 !== $treeResult['exitCode']) {
+            throw new DiscoveryException(\sprintf('git ls-tree failed for --baseline-base="%s": %s', $diffBase, trim($treeResult['stderr'])));
+        }
+
+        $diffResult = $this->runGit(['diff', '--name-only', '--diff-filter=ACMR', $baseRef], $repoRoot);
+        if (0 !== $diffResult['exitCode']) {
+            throw new DiscoveryException(\sprintf('git diff failed for --baseline-base="%s": %s', $diffBase, trim($diffResult['stderr'])));
+        }
+
+        $baseFiles = $this->resolveExistingRelativePaths($treeResult['stdout'], $repoRoot);
+        $changedSet = array_flip($this->resolveExistingRelativePaths($diffResult['stdout'], $repoRoot));
+
+        return array_values(array_filter(
+            $baseFiles,
+            static fn (string $file): bool => !isset($changedSet[$file]),
+        ));
+    }
+
+    /**
+     * @return array{0: string, 1: string}
+     */
+    private function resolveRepoAndBaseRef(string $diffBase, string $workingDirectory, string $optionName): array
+    {
         $topLevelResult = $this->runGit(['rev-parse', '--show-toplevel'], $workingDirectory);
         if (0 !== $topLevelResult['exitCode']) {
-            throw new DiscoveryException(\sprintf('Unable to resolve git repository root for --diff-base="%s": %s', $diffBase, trim($topLevelResult['stderr'])));
+            throw new DiscoveryException(\sprintf('Unable to resolve git repository root for %s="%s": %s', $optionName, $diffBase, trim($topLevelResult['stderr'])));
         }
 
         $repoRoot = trim($topLevelResult['stdout']);
 
         $verifyResult = $this->runGit(['rev-parse', '--verify', $diffBase], $repoRoot);
         if (0 !== $verifyResult['exitCode']) {
-            throw new DiscoveryException(\sprintf('Invalid git ref for --diff-base="%s": %s', $diffBase, trim($verifyResult['stderr'])));
+            throw new DiscoveryException(\sprintf('Invalid git ref for %s="%s": %s', $optionName, $diffBase, trim($verifyResult['stderr'])));
         }
 
         $mergeBaseResult = $this->runGit(['merge-base', $diffBase, 'HEAD'], $repoRoot);
         if (0 === $mergeBaseResult['exitCode'] && '' !== trim($mergeBaseResult['stdout'])) {
-            $baseCommit = trim($mergeBaseResult['stdout']);
-            $diffResult = $this->runGit(['diff', '--name-only', '--diff-filter=ACMR', $baseCommit], $repoRoot);
-        } else {
-            $diffResult = $this->runGit(['diff', '--name-only', '--diff-filter=ACMR', $diffBase.'...HEAD'], $repoRoot);
+            return [$repoRoot, trim($mergeBaseResult['stdout'])];
         }
 
-        if (0 !== $diffResult['exitCode']) {
-            throw new DiscoveryException(\sprintf('git diff failed for --diff-base="%s": %s', $diffBase, trim($diffResult['stderr'])));
-        }
+        return [$repoRoot, $diffBase];
+    }
 
-        $lines = preg_split("/\r\n|\n|\r/", trim($diffResult['stdout']));
+    /**
+     * @return list<string>
+     */
+    private function resolveExistingRelativePaths(string $stdout, string $repoRoot): array
+    {
+        $lines = preg_split("/\r\n|\n|\r/", trim($stdout));
         if (false === $lines) {
             return [];
         }
