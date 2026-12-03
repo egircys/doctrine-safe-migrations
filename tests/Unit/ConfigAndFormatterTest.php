@@ -7,9 +7,11 @@ namespace Egircys\DoctrineSafeMigrations\Tests\Unit;
 use Egircys\DoctrineSafeMigrations\Enum\Dialect;
 use Egircys\DoctrineSafeMigrations\Enum\Severity;
 use Egircys\DoctrineSafeMigrations\Exception\InvalidInputException;
+use Egircys\DoctrineSafeMigrations\Formatter\CompactTextFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\GithubFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\JsonFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\SarifFormatter;
+use Egircys\DoctrineSafeMigrations\Formatter\SummaryTextFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\TextFormatter;
 use Egircys\DoctrineSafeMigrations\Result\AnalysisReport;
 use Egircys\DoctrineSafeMigrations\Result\ParseError;
@@ -160,5 +162,91 @@ final class ConfigAndFormatterTest extends TestCase
         );
 
         self::assertSame('', (new GithubFormatter())->format($cleanReport));
+    }
+
+    public function testCompactAndSummaryFormattersRenderConciseOutput(): void
+    {
+        $highA = new Violation(
+            ruleId: 'pg.create-index-not-concurrent',
+            severity: Severity::High,
+            filePath: 'migrations/VersionA.php',
+            line: 12,
+            method: 'up',
+            sql: 'CREATE INDEX idx_a ON orders (email)',
+            message: 'Missing CONCURRENTLY.',
+            recipe: "Step 1\nStep 2",
+            fingerprint: 'fp-a',
+        );
+        $highB = new Violation(
+            ruleId: 'pg.create-index-not-concurrent',
+            severity: Severity::High,
+            filePath: 'migrations/VersionA.php',
+            line: 14,
+            method: 'up',
+            sql: 'CREATE INDEX idx_b ON orders (status)',
+            message: 'Missing CONCURRENTLY.',
+            recipe: "Step 1\nStep 2",
+            fingerprint: 'fp-b',
+        );
+        $crit = new Violation(
+            ruleId: 'generic.drop-table',
+            severity: Severity::Critical,
+            filePath: 'migrations/VersionB.php',
+            line: 9,
+            method: 'up',
+            sql: 'DROP TABLE legacy',
+            message: 'Irreversible drop.',
+            recipe: 'Verify backup.',
+            fingerprint: 'fp-c',
+        );
+
+        $report = new AnalysisReport(
+            dialect: Dialect::PostgreSQL,
+            version: '0.2.2',
+            failLevel: Severity::High,
+            failOnUnanalyzed: false,
+            scannedFiles: 3,
+            analyzedMigrations: 2,
+            violations: [$highA, $highB, $crit],
+            suppressedViolations: [],
+            baselinedViolations: [],
+            parseErrors: [new ParseError('migrations/Broken.php', 'Syntax error')],
+        );
+
+        $compact = new CompactTextFormatter();
+        self::assertTrue($compact->supports('compact'));
+        self::assertFalse($compact->supports('text'));
+        $compactOut = $compact->format($report);
+        self::assertStringContainsString('[PARSE ERROR] migrations/Broken.php: Syntax error', $compactOut);
+        self::assertStringContainsString('[HIGH] migrations/VersionA.php:12 (pg.create-index-not-concurrent) [up] - Missing CONCURRENTLY.', $compactOut);
+        self::assertStringNotContainsString('Safe recipe:', $compactOut);
+        self::assertStringContainsString('ERROR | dialect=postgresql', $compactOut);
+
+        $summary = new SummaryTextFormatter();
+        self::assertTrue($summary->supports('summary'));
+        self::assertFalse($summary->supports('text'));
+        $summaryOut = $summary->format($report);
+        self::assertStringContainsString('Findings by rule:', $summaryOut);
+        self::assertStringContainsString('pg.create-index-not-concurrent (HIGH): 2', $summaryOut);
+        self::assertStringContainsString('generic.drop-table (CRITICAL): 1', $summaryOut);
+        self::assertStringContainsString('Findings by file:', $summaryOut);
+        self::assertStringContainsString('migrations/VersionA.php: 2 (high=2)', $summaryOut);
+        self::assertStringContainsString('migrations/VersionB.php: 1 (critical=1)', $summaryOut);
+        self::assertStringNotContainsString('Safe recipe:', $summaryOut);
+
+        $cleanReport = new AnalysisReport(
+            dialect: Dialect::PostgreSQL,
+            version: '0.2.2',
+            failLevel: Severity::High,
+            failOnUnanalyzed: false,
+            scannedFiles: 1,
+            analyzedMigrations: 1,
+            violations: [],
+            suppressedViolations: [],
+            baselinedViolations: [],
+            parseErrors: [],
+        );
+        self::assertStringStartsWith('OK | dialect=postgresql', $compact->format($cleanReport));
+        self::assertStringStartsWith('OK | dialect=postgresql', $summary->format($cleanReport));
     }
 }

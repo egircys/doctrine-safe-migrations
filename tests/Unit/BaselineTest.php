@@ -144,6 +144,42 @@ final class BaselineTest extends TestCase
         }
     }
 
+    public function testTotalFindingsCountsGroupedDuplicatesAccurately(): void
+    {
+        $tmpDir = sys_get_temp_dir().'/dsm_dup_baseline_'.bin2hex(random_bytes(6));
+        mkdir($tmpDir, 0o775, true);
+        $migFile = $tmpDir.'/VersionDup.php';
+        file_put_contents($migFile, <<<'PHP'
+            <?php
+            use Doctrine\Migrations\AbstractMigration;
+            final class VersionDup extends AbstractMigration {
+                public function up($schema): void {
+                    $this->addSql("SET lock_timeout = '2s'");
+                    $this->addSql('DROP TABLE legacy_dup');
+                    $this->addSql('DROP TABLE legacy_dup');
+                }
+            }
+            PHP);
+
+        try {
+            $analyzer = ApplicationFactory::createAnalyzer();
+            $config = new CheckConfig(dialect: Dialect::PostgreSQL, workingDirectory: $tmpDir);
+            $report = $analyzer->analyzeFiles([$migFile], $config);
+            self::assertCount(2, $report->violations);
+
+            $baseline = Baseline::fromFindings($report->violations);
+            self::assertCount(1, $baseline->entries);
+            self::assertSame(2, $baseline->totalFindings());
+
+            $filtered = $analyzer->analyzeFiles([$migFile], $config, $baseline);
+            self::assertSame([], $filtered->violations);
+            self::assertCount(2, $filtered->baselinedViolations);
+        } finally {
+            @unlink($migFile);
+            @rmdir($tmpDir);
+        }
+    }
+
     public function testMalformedBaselineThrowsBaselineException(): void
     {
         $tmpFile = tempnam(sys_get_temp_dir(), 'dsm_bad_baseline_');

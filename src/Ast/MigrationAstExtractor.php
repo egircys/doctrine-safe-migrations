@@ -72,6 +72,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
         private StaticStringEvaluator $stringEvaluator,
         private SuppressionParser $suppressionParser,
         private Standard $prettyPrinter,
+        private ReadOnlySelectChecker $readOnlySelectChecker,
     ) {
     }
 
@@ -301,7 +302,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
             ? $schemaParameter->name
             : null;
 
-        $visitor = new class($methodName, $this->stringEvaluator, $this->prettyPrinter, $schemaVariable, $properties) extends NodeVisitorAbstract {
+        $visitor = new class($methodName, $this->stringEvaluator, $this->prettyPrinter, $this->readOnlySelectChecker, $schemaVariable, $properties) extends NodeVisitorAbstract {
             private const NON_SQL_MIGRATION_METHODS = [
                 'abortif', 'skipif', 'warnif', 'write', 'getdescription', 'istransactional',
                 'getsql', 'isfrozen', 'freeze', 'getconnection',
@@ -393,6 +394,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 private readonly string $methodName,
                 private readonly StaticStringEvaluator $evaluator,
                 private readonly Standard $printer,
+                private readonly ReadOnlySelectChecker $readOnlySelectChecker,
                 ?string $schemaVariable,
                 MigrationPropertyReferences $properties,
             ) {
@@ -857,8 +859,8 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                         if (null === $name || \in_array($name, self::DATABASE_EXECUTION_METHODS, true)) {
                             return 'Direct database execution cannot be statically analyzed; use addSql() for analyzable SQL.';
                         }
-                        if (\in_array($name, self::DATABASE_RESULT_METHODS, true) && !$this->isLiteralReadQuery($node)) {
-                            return 'Database fetch/iterate methods execute their SQL; this query is not a proven literal-only read and must be reviewed.';
+                        if (\in_array($name, self::DATABASE_RESULT_METHODS, true) && !$this->isReadOnlySelectQuery($node)) {
+                            return 'Database fetch/iterate methods execute their SQL; this query is not a proven literal or system-catalog read-only SELECT and must be reviewed.';
                         }
                     }
                 }
@@ -866,7 +868,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                 return null;
             }
 
-            private function isLiteralReadQuery(MethodCall|NullsafeMethodCall $node): bool
+            private function isReadOnlySelectQuery(MethodCall|NullsafeMethodCall $node): bool
             {
                 if ($node->isFirstClassCallable()) {
                     return false;
@@ -885,12 +887,7 @@ final readonly class MigrationAstExtractor implements MigrationParserInterface
                     return false;
                 }
 
-                // A SELECT prefix is insufficient: functions, writable CTEs and extra statements can write.
-                // Deliberately allow only scalar literal probes, without dialect-dependent string escaping.
-                $literal = "(?:[+-]?[0-9]+(?:\\.[0-9]+)?|NULL|TRUE|FALSE|'(?:[^'\\\\]|'')*')";
-                $projection = $literal.'(?:\\s+AS\\s+[a-z_][a-z0-9_]*)?';
-
-                return 1 === preg_match('/\\ASELECT\\s+'.$projection.'(?:\\s*,\\s*'.$projection.')*\\s*;?\\s*\\z/iD', trim($query));
+                return $this->readOnlySelectChecker->isProvenReadOnlySelect($query);
             }
 
             private function isSchemaCollection(Expr $expression): bool

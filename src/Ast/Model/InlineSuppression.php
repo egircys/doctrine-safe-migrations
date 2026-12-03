@@ -16,6 +16,7 @@ final readonly class InlineSuppression
         public int $targetLine,
         public array $ruleIds,
         public string $reason,
+        public bool $fileWide = false,
     ) {
     }
 
@@ -26,6 +27,10 @@ final readonly class InlineSuppression
     {
         if (!\in_array($ruleId, $this->ruleIds, true)) {
             return false;
+        }
+
+        if ($this->fileWide) {
+            return true;
         }
 
         return \in_array($this->targetLine, $candidateLines, true);

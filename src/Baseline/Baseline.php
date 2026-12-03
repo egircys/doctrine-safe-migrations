@@ -20,6 +20,19 @@ final readonly class Baseline
     }
 
     /**
+     * Total number of individual findings represented by this baseline (sum of entry counts).
+     */
+    public function totalFindings(): int
+    {
+        $total = 0;
+        foreach ($this->entries as $entry) {
+            $total += $entry->count;
+        }
+
+        return $total;
+    }
+
+    /**
      * @param list<Violation> $violations
      */
     public static function fromFindings(array $violations): self

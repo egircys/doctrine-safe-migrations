@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Egircys\DoctrineSafeMigrations\File;
 
 use Egircys\DoctrineSafeMigrations\Exception\DiscoveryException;
+use Egircys\DoctrineSafeMigrations\Exception\InvalidInputException;
 
 /**
  * @internal
@@ -22,9 +23,11 @@ final readonly class MigrationFileDiscoverer implements MigrationFileDiscovererI
         ?string $diffBase = null,
         ?string $stdinContent = null,
     ): array {
+        $explicitStdinRequested = false;
         $expandedInputs = [];
         foreach ($inputPaths as $path) {
             if ('-' === $path) {
+                $explicitStdinRequested = true;
                 foreach ($this->parseStdinPaths($stdinContent ?? '') as $stdinPath) {
                     $expandedInputs[] = $stdinPath;
                 }
@@ -32,6 +35,10 @@ final readonly class MigrationFileDiscoverer implements MigrationFileDiscovererI
             }
 
             $expandedInputs[] = $path;
+        }
+
+        if ([] === $expandedInputs && $explicitStdinRequested) {
+            return [];
         }
 
         if ([] === $expandedInputs && null !== $stdinContent && '' !== trim($stdinContent)) {
@@ -90,6 +97,47 @@ final readonly class MigrationFileDiscoverer implements MigrationFileDiscovererI
         sort($files, \SORT_STRING);
 
         return $files;
+    }
+
+    public function filterForBaseline(
+        array $files,
+        string $workingDirectory,
+        ?string $baselineBase = null,
+        ?string $baselineUntil = null,
+    ): array {
+        $scoped = $files;
+
+        if (null !== $baselineBase) {
+            $unchangedSet = array_flip($this->gitDiffResolver->resolveUnchangedFilesAtRef($baselineBase, $workingDirectory));
+            $scoped = array_values(array_filter(
+                $scoped,
+                static fn (string $file): bool => isset($unchangedSet[$file]),
+            ));
+        }
+
+        if (null !== $baselineUntil) {
+            $cutoff = $this->normalizeVersionCutoff($baselineUntil);
+            $scoped = array_values(array_filter(
+                $scoped,
+                static fn (string $file): bool => strcmp(pathinfo($file, \PATHINFO_FILENAME), $cutoff) <= 0,
+            ));
+        }
+
+        sort($scoped, \SORT_STRING);
+
+        return $scoped;
+    }
+
+    private function normalizeVersionCutoff(string $rawCutoff): string
+    {
+        $trimmed = trim($rawCutoff);
+        $base = basename(str_replace('\\', '/', $trimmed));
+        $normalized = (string) preg_replace('/\.php$/i', '', $base);
+        if ('' === $normalized) {
+            throw new InvalidInputException('Option --baseline-until must specify a non-empty migration filename or version.');
+        }
+
+        return $normalized;
     }
 
     /**

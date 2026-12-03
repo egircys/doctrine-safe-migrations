@@ -8,6 +8,7 @@ use Egircys\DoctrineSafeMigrations\Analyzer\MigrationAnalyzer;
 use Egircys\DoctrineSafeMigrations\Analyzer\MigrationAnalyzerInterface;
 use Egircys\DoctrineSafeMigrations\Ast\MigrationAstExtractor;
 use Egircys\DoctrineSafeMigrations\Ast\MigrationParserInterface;
+use Egircys\DoctrineSafeMigrations\Ast\ReadOnlySelectChecker;
 use Egircys\DoctrineSafeMigrations\Ast\StaticStringEvaluator;
 use Egircys\DoctrineSafeMigrations\Ast\SuppressionParser;
 use Egircys\DoctrineSafeMigrations\AutoDetection\ProjectDetector;
@@ -23,10 +24,12 @@ use Egircys\DoctrineSafeMigrations\Environment\SystemEnvironment;
 use Egircys\DoctrineSafeMigrations\File\GitDiffResolver;
 use Egircys\DoctrineSafeMigrations\File\MigrationFileDiscoverer;
 use Egircys\DoctrineSafeMigrations\File\MigrationFileDiscovererInterface;
+use Egircys\DoctrineSafeMigrations\Formatter\CompactTextFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\GithubFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\JsonFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\ReportFormatterInterface;
 use Egircys\DoctrineSafeMigrations\Formatter\SarifFormatter;
+use Egircys\DoctrineSafeMigrations\Formatter\SummaryTextFormatter;
 use Egircys\DoctrineSafeMigrations\Formatter\TextFormatter;
 use Egircys\DoctrineSafeMigrations\Rule\Generic\DropColumnRule;
 use Egircys\DoctrineSafeMigrations\Rule\Generic\DropTableRule;
@@ -124,6 +127,7 @@ final readonly class ApplicationFactory
             stringEvaluator: new StaticStringEvaluator(),
             suppressionParser: self::createSuppressionParser(),
             prettyPrinter: new Standard(),
+            readOnlySelectChecker: new ReadOnlySelectChecker(),
         );
     }
 
@@ -200,6 +204,8 @@ final readonly class ApplicationFactory
     {
         return [
             new TextFormatter(),
+            new CompactTextFormatter(),
+            new SummaryTextFormatter(),
             new JsonFormatter(),
             new GithubFormatter(),
             new SarifFormatter(),

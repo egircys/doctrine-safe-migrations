@@ -74,7 +74,7 @@ final readonly class SuppressionParser
                 $lineNumber = $comment['line'] + $offset;
                 $cleaned = $this->stripCommentDelimiters($rawLine);
 
-                if (1 !== preg_match('/safe-migrations:(ignore(?:-next-line)?)\b(.*)$/i', $cleaned, $matches)) {
+                if (1 !== preg_match('/safe-migrations:(ignore(?:-next-line|-file)?)\b(.*)$/i', $cleaned, $matches)) {
                     continue;
                 }
 
@@ -160,6 +160,16 @@ final readonly class SuppressionParser
                         line: $lineNumber,
                         rawComment: trim($rawLine),
                         message: 'Inline suppression must specify at least one valid rule ID before "--".',
+                    );
+                    continue;
+                }
+
+                if ('ignore-file' === $directive) {
+                    $suppressions[] = new InlineSuppression(
+                        targetLine: $lineNumber,
+                        ruleIds: $ruleIds,
+                        reason: $reason,
+                        fileWide: true,
                     );
                     continue;
                 }

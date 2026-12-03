@@ -35,8 +35,14 @@ Generate a typed `doctrine-safe-migrations.php` configuration file (and optional
 # Interactive setup
 vendor/bin/doctrine-safe-migrations init
 
-# Scripted / non-interactive setup with baseline
-vendor/bin/doctrine-safe-migrations init --dialect=postgresql --path=migrations --with-baseline --no-interaction
+# Scripted / non-interactive setup with baseline and strict unanalyzed checks
+vendor/bin/doctrine-safe-migrations init --dialect=postgresql --path=migrations --with-baseline --fail-on-unanalyzed --no-interaction
+
+# Adopt mid-PR: baseline only migrations already unchanged on origin/main (keeps new/untracked PR migrations active)
+vendor/bin/doctrine-safe-migrations init --dialect=postgresql --path=migrations --baseline-base=origin/main --no-interaction
+
+# Or scope baseline without git by version cutoff
+vendor/bin/doctrine-safe-migrations init --dialect=postgresql --path=migrations --baseline-until=Version20261130000000 --no-interaction
 ```
 
 Pass `--force` to overwrite an existing `doctrine-safe-migrations.php`.
@@ -96,7 +102,7 @@ jobs:
         with:
           php-version: '8.2'
           tools: composer:v2
-      - uses: egircys/doctrine-safe-migrations@v0.2.1
+      - uses: egircys/doctrine-safe-migrations@v0.2.2
         with:
           diff-base: origin/${{ github.base_ref }}
 ```
@@ -105,7 +111,7 @@ Available action inputs: `paths`, `dialect`, `config`, `baseline`, `fail-level`,
 
 Omitted inputs preserve CLI configuration and auto-detection: `fail-level` uses the project's configured threshold, then `high`; `format` automatically uses GitHub annotations on GitHub Actions. Explicit inputs override these values. Configure `->withFailOnUnanalyzed(true)` in `doctrine-safe-migrations.php` to block incomplete analysis.
 
-For reproducible analyzer code, pin `uses:` to a reviewed commit SHA. Omitting `version` runs that checkout, including an unreleased commit. An explicit `version: '0.2.1'` instead installs that Composer release and is honored even when another version is already present in the project or a previous Action invocation. Composer version ranges are accepted but resolve according to the range; third-party runtime dependencies are still resolved within the package's declared constraints. Projects requiring an entirely locked dependency graph can install through their own `composer.lock` and run the CLI directly.
+For reproducible analyzer code, pin `uses:` to a reviewed commit SHA. Omitting `version` runs that checkout, including an unreleased commit. An explicit `version: '0.2.2'` instead installs that Composer release and is honored even when another version is already present in the project or a previous Action invocation. Composer version ranges are accepted but resolve according to the range; third-party runtime dependencies are still resolved within the package's declared constraints. Projects requiring an entirely locked dependency graph can install through their own `composer.lock` and run the CLI directly.
 
 The isolated Action does not load the project's Composer autoloader. Define custom rules in the configuration file or explicitly require their definition files. For custom rules that depend on the project's Composer autoloading or dependencies, use the project-installed CLI. This avoids mixing the selected analyzer with another installed analyzer or dependency version.
 
@@ -117,7 +123,7 @@ For GitHub Code Scanning, pass `--format=sarif > safe-migrations.sarif` and uplo
 
 ```text
 vendor/bin/doctrine-safe-migrations [check] [paths...] [options]
-vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-baseline] [--force] [--no-interaction]
+vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-baseline] [--baseline-base=...] [--baseline-until=...] [--fail-on-unanalyzed] [--force] [--no-interaction]
 ```
 
 | Option (`check`) | Default | Description |
@@ -125,13 +131,19 @@ vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-ba
 | `--config`, `-c` | Auto-detected (`doctrine-safe-migrations[.dist].php`) | Explicit PHP config file path |
 | `--no-config` | `false` | Ignore any PHP config file |
 | `--dialect`, `-d` | Config or auto-detected | Target dialect: `postgresql`, `mysql`, or `mariadb` |
-| `--format`, `-f` | `github` on GitHub Actions, else `text` | Output format: `text`, `json`, `github`, or `sarif` |
+| `--format`, `-f` | `github` on GitHub Actions, else `text` | Output format: `text`, `compact`, `summary`, `json`, `github`, or `sarif` |
+| `--compact` | `false` | Shorthand for `--format=compact` (one line per finding without SQL or recipes) |
+| `--summary` | `false` | Shorthand for `--format=summary` (counts grouped by rule and file) |
 | `--baseline`, `-b` | Config or `.doctrine-safe-migrations-baseline.json` (if present) | Path to baseline JSON file |
 | `--no-baseline` | `false` | Ignore any existing baseline file |
 | `--generate-baseline` | `false` | Write a baseline file for all current unsuppressed findings |
+| `--baseline-base` | *(none)* | With `--generate-baseline`: only baseline migrations unchanged at this git ref (e.g. `origin/main`) |
+| `--baseline-until` | *(none)* | With `--generate-baseline`: only baseline migrations whose filename/version is `<=` this cutoff |
 | `--fail-level` | Config or `high` | Minimum severity that fails with exit code `1`: `critical`, `high`, or `warning` |
 | `--fail-on-unanalyzed` | Config or `false` | Exit with code `2` for unsuppressed dynamic SQL, unsupported SQL syntax, or identifiable unexamined execution paths |
 | `--diff-base` | *(none)* | Only lint PHP files changed relative to a git ref (e.g. `origin/main`) |
+
+Pass `-` explicitly as a path argument to read newline-separated file paths from STDIN; zero-argument invocations never block on non-TTY STDIN.
 
 ### Deterministic Exit Codes
 
@@ -145,7 +157,7 @@ vendor/bin/doctrine-safe-migrations init [--path=...] [--dialect=...] [--with-ba
 
 ## Inline Suppressions (Mandatory Reason)
 
-Suppress an intentionally audited statement using `safe-migrations:ignore` (inline or on the line above) or `safe-migrations:ignore-next-line`. A non-empty explanation after `--` is **mandatory**; bare ignores are rejected with `analysis.invalid-suppression` and never suppress the underlying violation.
+Suppress an intentionally audited statement using `safe-migrations:ignore` (inline or on the line above), `safe-migrations:ignore-next-line`, or `safe-migrations:ignore-file` (for an entire audited migration file, e.g. a maintenance-window or read-only reference-table migration). A non-empty explanation after `--` is **mandatory**; bare ignores are rejected with `analysis.invalid-suppression` and never suppress the underlying violation.
 
 ```php
 // Valid:
@@ -154,6 +166,9 @@ $this->addSql('ALTER TABLE users DROP COLUMN legacy_token');
 
 // Valid inline:
 $this->addSql('DROP TABLE temp_import'); // safe-migrations:ignore generic.drop-table -- Retired in v3.1
+
+// Valid file-wide:
+// safe-migrations:ignore-file pg.alter-column-type, pg.create-index-not-concurrent -- Read-only reference tables rebuilt in maintenance window
 
 // Valid for audited dynamic SQL:
 // safe-migrations:ignore analysis.unanalyzed-sql -- Static table allowlist reviewed in PR #412
@@ -174,7 +189,7 @@ The analyzer checks recognized SQL operations and reports identifiable gaps in a
 - Each `UPDATE` or `DELETE` inside a writable CTE is checked in its own scope. An outer `WHERE` does not bound a different inner operation, and provably always-true predicates under SQL three-valued logic (such as `WHERE 1 = 1`, `WHERE TRUE`, `WHERE id = 5 OR 1 = 1`, `WHERE 1 <=> 1`, or `WHERE col IS NULL OR col IS NOT NULL`) are treated as unbounded (while selective conjunctions like `WHERE 1 = 1 AND id = 42`, `WHERE NOT NULL`, `WHERE col = col`, and MySQL/MariaDB `LIMIT`-bounded statements remain bounded).
 - Unsupported statements, procedural SQL, unparsed `ALTER TABLE` clauses, `CREATE TABLE ... INHERITS`, malformed token boundaries, session/autocommit changes (including `SET @@autocommit` and multi-assignment `SET`), and unmodeled table-populating query forms produce `analysis.unanalyzed-sql`. Benign metadata statements (`COMMENT ON ...`, `CREATE/ALTER/DROP SEQUENCE`) are recognized without spurious warnings, and recognized sibling operations still produce their own findings.
 - Local helpers, migration class traits (`use SomeTrait;`), `$this->sm` schema manager mutations, constructors (`new`) and external calls receiving migration/database/schema references (directly, by reference, via `$this->prop`, or inside arrays/ternaries/coalesces), and identifiable SQL-capable callback invocations (including `->__invoke()`, `->call()`, and array-indexed callables) are reported for manual review. Helper and trait bodies are not expanded. Stored callable bodies do not establish that their SQL executes.
-- DBAL query-taking fetch/iterate convenience methods are execution paths too: returning rows does not establish that SQL is read-only. Unexamined calls produce `analysis.unanalyzed-sql`; only a narrow set of literal-only SELECT probes is exempt. Connection/schema property aliases are retained conservatively across `preUp()`, `up()`, and `postUp()`, and known schema collections propagate their element references through `foreach`.
+- DBAL query-taking fetch/iterate convenience methods are execution paths too: returning rows does not establish that SQL is read-only. Unexamined calls produce `analysis.unanalyzed-sql`; only provably read-only static literal and system-catalog `SELECT` probes (such as `pg_attribute`, `pg_class`, `pg_catalog.*`, `information_schema.*`, `performance_schema.*`, and `sqlite_master` using only pure built-in functions, without application table/view reads, writable CTEs, locking clauses, `SELECT INTO`, stacked statements, or unknown/schema-qualified function calls) are exempt. Connection/schema property aliases are retained conservatively across `preUp()`, `up()`, and `postUp()`, and known schema collections propagate their element references through `foreach`.
 - Discovered migration candidates with custom or unresolved parent classes produce incomplete-analysis diagnostics instead of silently disappearing from the report. Locally visible SQL is still checked, but inherited implementations are not loaded or executed.
 - SQL in branches or loops is checked for possible hazards, but conditional statements cannot establish protective facts. This is conservative single-file syntactic analysis, not whole-program PHP control-flow analysis, and does not inspect runtime database versions, storage engines, `sql_mode`, `foreign_key_checks`, table sizes, or Doctrine's `all_or_nothing` runner configuration.
 - On PostgreSQL, multiple semicolon-separated statements inside a single `$this->addSql("stmt1; stmt2")` call execute in an implicit transaction block even when `isTransactional()` returns `false`. Both `CONCURRENTLY` statements and `ADD ... NOT VALID` followed by `VALIDATE CONSTRAINT` inside the same multi-statement `addSql()` call are flagged accordingly.
@@ -195,7 +210,7 @@ Suppressing an incomplete-analysis warning records a manual review; it does not 
 
 Baseline format **2** uses fingerprints that preserve object identity. Format 1 and unversioned baselines are rejected instead of silently reusing approvals created by older normalization. Adding new rules or hardening existing rules can also surface previously missed hazards on existing migrations.
 
-Version 0.2.1 retains baseline format 2 and the existing rule IDs/severities. Its tighter execution coverage and exemptions can produce additional findings. Review them before accepting any baseline changes; a baseline upgrade is not required merely to install 0.2.1. See [CHANGELOG.md](CHANGELOG.md) for the patch scope.
+Version 0.2.2 retains baseline format 2 and the existing rule IDs/severities. Existing baselines do not require migration merely to upgrade to 0.2.2. See [CHANGELOG.md](CHANGELOG.md) for the release scope.
 
 Review current findings before regenerating a baseline:
 
